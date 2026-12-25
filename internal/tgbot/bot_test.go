@@ -188,6 +188,66 @@ func TestJobTimeout(t *testing.T) {
 	r.statusGone()
 }
 
+func withSTTToken(c *Config) { c.STTToken = NewSecret(testSTTToken) }
+
+func TestSTTTokenIsSentWithEveryRequest(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*Config)
+		header string
+	}{
+		"token set": {withSTTToken, "Bearer " + testSTTToken},
+		"no token":  {nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, c.change)
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != "Fixed text." {
+				t.Fatalf("reply = %q", got)
+			}
+			// One submit, then three status requests: queued, running, done.
+			want := []string{"POST " + c.header, "GET " + c.header, "GET " + c.header, "GET " + c.header}
+			if got := r.stt.seen(); !slices.Equal(got, want) {
+				t.Fatalf("requests = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSTTUnauthorizedIsNotRetried(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup    func(*fakeSTT)
+		requests int
+		err      string
+	}{
+		"on submit": {func(f *fakeSTT) {
+			f.submit = func(w http.ResponseWriter, _ int) bool { unauthorized(w); return true }
+		}, 1, "stt submit: http 401"},
+		"on status": {func(f *fakeSTT) {
+			f.status = func(w http.ResponseWriter, _ string, _ int) { unauthorized(w) }
+		}, 2, "stt job: http 401"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, withSTTToken)
+			c.setup(r.stt)
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != textFailed {
+				t.Fatalf("reply = %q", got)
+			}
+			r.statusGone()
+			_ = r.stop()
+			if got := r.stt.seen(); len(got) != c.requests {
+				t.Fatalf("%d requests to go-stt, want %d", len(got), c.requests)
+			}
+			if log := r.log.String(); !strings.Contains(log, "outcome=stt_unauthorized") || !strings.Contains(log, c.err) {
+				t.Fatalf("the log misses the state:\n%s", log)
+			}
+			r.noLeaks()
+		})
+	}
+}
+
 // refusedEarly checks that nothing was downloaded and go-stt was not called.
 func (r *rig) refusedEarly() {
 	r.t.Helper()
@@ -516,7 +576,7 @@ func (r *rig) noLeaks() {
 	r.t.Helper()
 	log := r.log.String()
 	for _, s := range []string{
-		testToken, "TEST-token", "/bot", "://", "127.0.0.1", "secret_path", "secret_file", "secret_username",
+		testToken, "TEST-token", testSTTToken, "stt-TEST", "Bearer", "/bot", "://", "127.0.0.1", "secret_path", "secret_file", "secret_username",
 		"Secretname", "secret words", "Secret words", fmt.Sprint(friend), fmt.Sprint(stranger), audioRaw,
 	} {
 		if strings.Contains(log, s) {
@@ -572,17 +632,27 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 			r.noLeaks()
 		})
 	}
-	t.Run("stt", func(t *testing.T) {
-		r := newRig(t, nil)
-		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { hangUp(w) }
-		r.tg.push(friend, voice())
-		r.start()
-		r.oneReply()
-		if !strings.Contains(r.log.String(), "stt job: connection") {
-			t.Fatalf("the forced error is not in the log:\n%s", r.log)
-		}
-		r.noLeaks()
-	})
+	for op, breakIt := range map[string]func(*fakeSTT){
+		"stt submit": func(f *fakeSTT) {
+			f.submit = func(w http.ResponseWriter, _ int) bool { hangUp(w); return true }
+		},
+		"stt job": func(f *fakeSTT) {
+			f.status = func(w http.ResponseWriter, _ string, _ int) { hangUp(w) }
+		},
+	} {
+		t.Run(op, func(t *testing.T) {
+			r := newRig(t, withSTTToken)
+			breakIt(r.stt)
+			r.tg.push(friend, voice())
+			r.start()
+			r.oneReply()
+			_ = r.stop()
+			if !strings.Contains(r.log.String(), op+": connection") {
+				t.Fatalf("the forced error is not in the log:\n%s", r.log)
+			}
+			r.noLeaks()
+		})
+	}
 }
 
 func TestRedirectIsNotFollowed(t *testing.T) {

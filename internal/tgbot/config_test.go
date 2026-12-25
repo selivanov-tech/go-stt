@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const testToken = "1000001:TEST-token_value"
+const (
+	testToken    = "1000001:TEST-token_value"
+	testSTTToken = "stt-TEST.token~value+/42=="
+)
 
 func env(vars map[string]string) func(string) string {
 	return func(k string) string { return vars[k] }
@@ -24,7 +27,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Token.reveal() != testToken || len(cfg.AllowedChats) != 0 || cfg.STTURL != "http://127.0.0.1:8080" ||
-		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 {
+		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -58,6 +61,10 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 		"no token":           {},
 		"both token sources": {"TGBOT_TOKEN": testToken, "TGBOT_TOKEN_FILE": "/" + bad},
 		"token format":       {"TGBOT_TOKEN": bad},
+		"both stt sources":   {"TGBOT_TOKEN": testToken, "TGBOT_STT_TOKEN": testSTTToken, "TGBOT_STT_TOKEN_FILE": "/" + bad},
+		"stt name:token":     {"TGBOT_TOKEN": testToken, "TGBOT_STT_TOKEN": "name:" + bad},
+		"stt token space":    {"TGBOT_TOKEN": testToken, "TGBOT_STT_TOKEN": bad + " x"},
+		"stt file missing":   {"TGBOT_TOKEN": testToken, "TGBOT_STT_TOKEN_FILE": "/nonexistent/" + bad},
 		"token file missing": {"TGBOT_TOKEN_FILE": "/nonexistent/" + bad},
 		"chat not a number":  {"TGBOT_TOKEN": testToken, "TGBOT_ALLOWED_CHATS": "1," + bad},
 		"group chat id":      {"TGBOT_TOKEN": testToken, "TGBOT_ALLOWED_CHATS": "-1001"},
@@ -72,7 +79,7 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 			if err == nil {
 				t.Fatal("no error")
 			}
-			for _, secret := range []string{bad, testToken, "-1001"} {
+			for _, secret := range []string{bad, testToken, testSTTToken, "-1001"} {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatalf("the error shows a value: %v", err)
 				}
@@ -81,19 +88,49 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 	}
 }
 
+func TestSTTTokenSources(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for name, vars := range map[string]map[string]string{
+		"variable": {"TGBOT_STT_TOKEN": testSTTToken},
+		"file":     {"TGBOT_STT_TOKEN_FILE": write("good", testSTTToken+"\n")},
+	} {
+		vars["TGBOT_TOKEN"] = testToken
+		cfg, err := LoadConfig(env(vars))
+		if err != nil || cfg.STTToken.reveal() != testSTTToken {
+			t.Errorf("%s: token not loaded, err = %v", name, err)
+		}
+	}
+	// Going on without a token would hide the mistake behind 401 answers.
+	_, err := LoadConfig(env(map[string]string{"TGBOT_TOKEN": testToken, "TGBOT_STT_TOKEN_FILE": write("empty", " \n")}))
+	if err == nil || !strings.Contains(err.Error(), "TGBOT_STT_TOKEN_FILE is empty") {
+		t.Errorf("empty file: err = %v", err)
+	}
+}
+
 func TestSecretIsNeverPrinted(t *testing.T) {
-	cfg := Config{Token: NewSecret(testToken)}
-	client := newTelegram("http://127.0.0.1", cfg.Token) // holds it in an unexported field
+	cfg := Config{Token: NewSecret(testToken), STTToken: NewSecret(testSTTToken)}
+	// Both clients hold a token in an unexported field.
+	tg, stt := newTelegram("http://127.0.0.1", cfg.Token), newSTT("http://127.0.0.1", cfg.STTToken)
 	var out bytes.Buffer
 	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
 		fmt.Fprintf(&out, format, cfg)
 		fmt.Fprintf(&out, format, cfg.Token)
-		fmt.Fprintf(&out, format, *client)
+		fmt.Fprintf(&out, format, *tg)
+		fmt.Fprintf(&out, format, *stt)
 	}
 	slog.New(slog.NewTextHandler(&out, nil)).Info("x", "cfg", cfg, "token", cfg.Token)
 	slog.New(slog.NewJSONHandler(&out, nil)).Info("x", "cfg", cfg, "token", cfg.Token)
 	_ = json.NewEncoder(&out).Encode(cfg)
-	if strings.Contains(out.String(), testToken) || strings.Contains(out.String(), fmt.Sprintf("%x", testToken)) {
-		t.Fatalf("token printed:\n%s", out.String())
+	for _, token := range []string{testToken, testSTTToken} {
+		if strings.Contains(out.String(), token) || strings.Contains(out.String(), fmt.Sprintf("%x", token)) {
+			t.Fatalf("token printed:\n%s", out.String())
+		}
 	}
 }

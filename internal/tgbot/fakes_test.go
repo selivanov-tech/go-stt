@@ -170,6 +170,7 @@ type fakeSTT struct {
 	mu       sync.Mutex
 	requests []map[string]any
 	polls    int
+	auth     []string                                // "METHOD Authorization" of every request, in order
 	submit   func(w http.ResponseWriter, n int) bool // may answer the n-th submit itself
 	status   func(w http.ResponseWriter, id string, n int)
 }
@@ -183,6 +184,9 @@ func newFakeSTT(t *testing.T) *fakeSTT {
 }
 
 func (f *fakeSTT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.auth = append(f.auth, r.Method+" "+strings.Join(r.Header.Values("Authorization"), ","))
+	f.mu.Unlock()
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/jobs" {
 		var req map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -216,6 +220,20 @@ func (f *fakeSTT) submitted() []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]map[string]any(nil), f.requests...)
+}
+
+// seen returns the method and Authorization header of every request.
+func (f *fakeSTT) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.auth...)
+}
+
+// unauthorized answers like go-stt, plus a token echo that must not reach the log.
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"bad token ` + testSTTToken + `"}`))
 }
 
 func corrected(text, fixed string) map[string]any {

@@ -43,13 +43,17 @@ type Config struct {
 	Token        Secret
 	AllowedChats []int64       // private chats that get service; empty means nobody
 	STTURL       string        // go-stt base URL, no trailing slash
+	STTToken     Secret        // bearer token for go-stt; empty means none is sent
 	Language     string        // language sent with every job
 	Workers      int           // messages handled at once
 	JobTimeout   time.Duration // cap for one recording, resend included
 	MaxAudio     time.Duration // longest recording accepted; 0 means no limit
 }
 
-var tokenFormat = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
+var (
+	tokenFormat  = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
+	bearerFormat = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`) // RFC 6750, section 2.1
+)
 
 // LoadConfig reads the TGBOT_* variables. Errors name the variable, never its value.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -60,7 +64,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return def
 	}
 
-	token, err := loadToken(get("TGBOT_TOKEN", ""), get("TGBOT_TOKEN_FILE", ""))
+	token, err := loadToken(get)
+	if err != nil {
+		return Config{}, err
+	}
+	sttToken, err := loadSTTToken(get)
 	if err != nil {
 		return Config{}, err
 	}
@@ -89,6 +97,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Token:        token,
 		AllowedChats: chats,
 		STTURL:       sttURL,
+		STTToken:     sttToken,
 		Language:     get("TGBOT_LANGUAGE", "ru"),
 		Workers:      workers,
 		JobTimeout:   jobTimeout,
@@ -96,29 +105,61 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}, nil
 }
 
-func loadToken(value, file string) (Secret, error) {
-	if (value == "") == (file == "") {
-		return Secret{}, errors.New("set exactly one of TGBOT_TOKEN and TGBOT_TOKEN_FILE")
+func loadToken(get func(key, def string) string) (Secret, error) {
+	value, err := readSecret(get, "TGBOT_TOKEN")
+	if err != nil {
+		return Secret{}, err
 	}
-	if file != "" {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			// The path is left out: a token pasted into the wrong variable would be in it.
-			reason := "read error"
-			switch {
-			case errors.Is(err, fs.ErrNotExist):
-				reason = "no such file"
-			case errors.Is(err, fs.ErrPermission):
-				reason = "permission denied"
-			}
-			return Secret{}, fmt.Errorf("cannot read the file named by TGBOT_TOKEN_FILE: %s", reason)
-		}
-		value = strings.TrimSpace(string(data))
+	if value == "" {
+		return Secret{}, errors.New("set TGBOT_TOKEN or TGBOT_TOKEN_FILE")
 	}
 	if !tokenFormat.MatchString(value) {
 		return Secret{}, errors.New("the bot token does not look like a Telegram token")
 	}
 	return NewSecret(value), nil
+}
+
+// loadSTTToken returns an empty Secret when no token is set: go-stt may run without
+// authentication.
+func loadSTTToken(get func(key, def string) string) (Secret, error) {
+	value, err := readSecret(get, "TGBOT_STT_TOKEN")
+	if err != nil || value == "" {
+		return Secret{}, err
+	}
+	if !bearerFormat.MatchString(value) {
+		return Secret{}, errors.New("the go-stt token has characters a bearer token cannot have " +
+			"(give the token alone, without the consumer name)")
+	}
+	return NewSecret(value), nil
+}
+
+// readSecret takes a value from the variable key or from the file named by key_FILE.
+// It returns "" when neither is set. An empty file is an error, not a missing value.
+func readSecret(get func(key, def string) string, key string) (string, error) {
+	value, file := get(key, ""), get(key+"_FILE", "")
+	if value != "" && file != "" {
+		return "", fmt.Errorf("set only one of %s and %s_FILE", key, key)
+	}
+	if file == "" {
+		return value, nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		// The path is left out: a token pasted into the wrong variable would be in it.
+		reason := "read error"
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			reason = "no such file"
+		case errors.Is(err, fs.ErrPermission):
+			reason = "permission denied"
+		}
+		return "", fmt.Errorf("cannot read the file named by %s_FILE: %s", key, reason)
+	}
+	value = strings.TrimSpace(string(data))
+	if value == "" {
+		return "", fmt.Errorf("the file named by %s_FILE is empty", key)
+	}
+	return value, nil
 }
 
 func parseChats(list string) ([]int64, error) {

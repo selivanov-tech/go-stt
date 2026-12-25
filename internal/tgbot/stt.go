@@ -25,12 +25,13 @@ const (
 
 type sttClient struct {
 	base   string
+	token  Secret // empty when the service has no authentication
 	client *http.Client
 }
 
 // newSTT ignores proxy settings: the audio goes to our own service and nowhere else.
-func newSTT(base string) *sttClient {
-	return &sttClient{base: base, client: newHTTPClient(false)}
+func newSTT(base string, token Secret) *sttClient {
+	return &sttClient{base: base, token: token, client: newHTTPClient(false)}
 }
 
 type sttJob struct {
@@ -100,6 +101,9 @@ func (c *sttClient) do(ctx context.Context, timeout time.Duration, op, method, p
 	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if token := c.token.reveal(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {

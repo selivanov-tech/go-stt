@@ -68,7 +68,7 @@ func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 		cfg:      cfg,
 		log:      log,
 		tg:       newTelegram(apiBase, cfg.Token),
-		stt:      newSTT(cfg.STTURL),
+		stt:      newSTT(cfg.STTURL, cfg.STTToken),
 		allowed:  allowed,
 		refusals: newRefusals(),
 		now:      time.Now,
@@ -290,6 +290,9 @@ func failure(ctx context.Context, err error, r result) result {
 		r.reply, r.outcome = textBusy, "busy"
 	case errors.Is(err, context.DeadlineExceeded):
 		r.reply, r.outcome = textTimeout, "timeout"
+	case ce != nil && strings.HasPrefix(ce.op, "stt ") && ce.code == http.StatusUnauthorized:
+		// Not retried: a wrong token stays wrong until somebody changes the setting.
+		r.reply, r.outcome = textFailed, "stt_unauthorized"
 	default:
 		r.reply, r.outcome = textFailed, "failed"
 	}
