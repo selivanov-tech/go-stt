@@ -65,6 +65,7 @@ Several engines on one recording, side by side: `make compare` in py-stt.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/healthz` | status, profile, default engine, worker URL |
+| `GET` | `/version` | `commit` and `build_time` of the build |
 | `GET` | `/v1/engines` | the worker's engines: spec, default model, languages, status (`available` · `not installed` · `stub` · `built-in`), and which are loaded; `502` when the worker is down |
 | `POST` | `/v1/transcribe` | sync transcribe; blocks until the engine answers (`STT_ENGINE_TIMEOUT`, default 30 min) |
 | `POST` | `/v1/jobs` | enqueue; returns `202 {job_id, status:"queued"}`; `503` when the queue is shut down |
@@ -87,6 +88,56 @@ Requests are capped at 32 MiB. `engine` defaults to `STT_DEFAULT_ENGINE`.
 
 The worker runs one transcription at a time, because local models share one GPU. `STT_QUEUE_WORKERS` sets how many jobs are sent to the worker at once, not how many run in parallel.
 
+### LLM correction
+
+Add `"correct": true` to either transcribe route and an LLM fixes punctuation, capitals, grammar and obvious recognition slips. The finished answer gets two more fields; `text` stays the raw recognizer output:
+
+```json
+{
+  "text": "so we meet on tuesday",
+  "corrected_text": "So we meet on Tuesday.",
+  "correction": { "status": "done", "model": "deepseek/deepseek-v4.1-flash-1214", "latency_ms": 900, "cost_usd": 0.00002 }
+}
+```
+
+| `correction.status` | Meaning |
+|---|---|
+| `done` | `corrected_text` is there |
+| `failed` | the LLM call failed, or its answer was cut off, much shorter or much longer than the transcript |
+| `unavailable` | `STT_CORRECT_API_KEY` is not set |
+| `skipped` | there was no text to correct |
+
+Except for `done`, `corrected_text` is absent and the request still succeeds with `text`.
+
+Correction sends the transcript (never the audio) to a third party. The request is built for [OpenRouter](https://openrouter.ai) and always carries `"provider": {"data_collection": "deny", "zdr": true}`: only providers that do not collect data and keep none of it may serve the call. `STT_CORRECT_PROVIDERS` narrows them further through `provider.only`. If no provider fits, the status is `failed`. Another OpenAI-compatible API gets the same body; it may ignore the `provider` and `reasoning` objects, and then this data policy does not apply, or reject them.
+
+Who serves a model, and which endpoints keep no data (no key needed):
+
+```bash
+curl https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints
+curl https://openrouter.ai/api/v1/endpoints/zdr
+```
+
+### Limits
+
+`STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is shutting down.
+
+A request keeps its place until its correction ends, but gives the transcription slot back before the LLM call. So the two settings together also bound the parallel LLM calls and the memory: each admitted request can hold up to 32 MiB of audio, and the default of 256 is meant for a personal machine, not for a small server. A value that is not a number stops the service at start.
+
+`/v1/transcribe` passes on the worker's `400` (unusable audio or engine) and `413` (audio too long); any other worker error is a `502`. A failed job keeps the worker's code in the text of `error`.
+
+The service logs one line per transcription with numbers and states: no text, no audio, no keys.
+
+### Docker image
+
+```bash
+make image     # go-stt:<commit>, linux/amd64, distroless, non-root
+docker run --rm -p 127.0.0.1:8081:8080 -e STT_ADDR=0.0.0.0:8080 \
+  -e STT_WORKER_URL=http://<worker>:8090 go-stt:<commit>
+```
+
+Inside the container the service still listens on loopback unless `STT_ADDR` says otherwise. There is no authentication: publish the port only to a trusted network. The health check of the image runs `/go-stt healthcheck`, which asks `/healthz`.
+
 ## How it is built
 
 | Package | What it does |
@@ -96,6 +147,9 @@ The worker runs one transcription at a time, because local models share one GPU.
 | `internal/queue` | `Queue` interface + `InProc`: a bounded worker pool. The task channel is never closed; shutdown cancels a context, so no `Submit` can pin a lock across a blocking send and the shutdown deadline always wins. `Submit` after shutdown returns `ErrClosed`. |
 | `internal/store` | `Store` interface + `Memory`: RW-mutex map bounded to 10,000 jobs with oldest-first eviction. `Build("sqlite"|"postgres")` returns "not implemented" on purpose. |
 | `internal/worker` | `Supervisor` starts the Python worker in its own process group, `Stop` sends `SIGTERM` to the group and `SIGKILL` after 5 s; `WaitHealthy` polls `/health` for up to 60 s. |
+| `internal/limit` | `Gate`: transcription slots and admitted places for both routes; sync calls go before jobs. |
+| `internal/correct` | `Corrector`: one LLM call per transcript, a check of the answer, and a failure category that is safe to log. |
+| `internal/buildinfo` | Commit and build time, set by the image build. |
 | `internal/config` | Env-driven config with `Validate()`: the `production` profile refuses to boot on the in-memory store, because it loses jobs on restart and grows without bound. |
 | `cmd/server` | Wiring: config → store → optional supervisor → queue → HTTP server; `SIGINT`/`SIGTERM` drain the server (10 s), shut the queue down, stop the worker. `log/slog` text logs. |
 
@@ -108,11 +162,16 @@ The worker runs one transcription at a time, because local models share one GPU.
 | `STT_STORE` | `memory` | `memory` works; `sqlite` / `postgres` are not implemented yet |
 | `STT_DEFAULT_ENGINE` | `python:mock` | `python:<mock|faster_whisper|mlx_whisper|parakeet_mlx>` or a cloud provider name (stub) |
 | `STT_ENGINE_TIMEOUT` | `30m` | cap for one transcription, sync or queued (Go duration) |
-| `STT_QUEUE_WORKERS` | `2` | worker-pool size |
-| `STT_QUEUE_BUFFER` | `256` | queued jobs before `Submit` blocks |
+| `STT_QUEUE_WORKERS` | `2` | transcriptions running at once, sync and queued together; match it to what the worker runs in parallel |
+| `STT_QUEUE_BUFFER` | `256` | requests admitted beside the running ones; more get `429`. `0` means nobody waits |
 | `STT_WORKER_URL` | `http://127.0.0.1:8090` | py-stt worker base URL |
 | `STT_WORKER_AUTOSTART` | `false` | start the worker from this process (`make dev` and `make up` set it) |
 | `STT_WORKER_CMD` / `STT_WORKER_DIR` | — | command and working dir for the supervised worker; the command is split on spaces |
+| `STT_CORRECT_API_KEY` | — | OpenRouter key; without it correction answers `unavailable` |
+| `STT_CORRECT_MODEL` | `deepseek/deepseek-v4.1-flash-1214` | model that corrects transcripts; it must allow reasoning to be switched off |
+| `STT_CORRECT_BASE_URL` | `https://openrouter.ai/api/v1` | API base; `/chat/completions` is added to it |
+| `STT_CORRECT_TIMEOUT` | `60s` | cap for one LLM call (Go duration) |
+| `STT_CORRECT_PROVIDERS` | — | comma-separated OpenRouter provider slugs allowed to serve the model; empty means any that fits the data policy |
 | `DEEPGRAM_API_KEY` … | — | reserved for the cloud engines (not wired yet) |
 
 See [`.env.example`](.env.example).
@@ -125,6 +184,8 @@ make lint     # golangci-lint v2: default set + bodyclose, misspell, unconvert; 
 ```
 
 Tests cover the API handlers (health, engines listing and `502` with the worker down, sync transcribe, missing-audio validation, the async job lifecycle with model, duration and segments, unknown job → 404) with a fake worker, config (validation, engine timeout parsing, loopback default address), the store (backend selection and oldest-first eviction), and the queue (every submitted task runs). CI: [`ci.yml`](.github/workflows/ci.yml) runs lint and race tests on every push and pull request.
+
+The correction and limit tests run against a fake LLM and a fake worker: every `correction.status` on both routes, the shared limit and the refusal beyond it, worker error codes, and a log without text, audio or key.
 
 ## Roadmap
 
