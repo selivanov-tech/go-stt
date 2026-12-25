@@ -1,0 +1,627 @@
+package tgbot
+
+import (
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf16"
+)
+
+func TestRecordingsAreTranscribed(t *testing.T) {
+	file := func(mime string) map[string]any {
+		return map[string]any{"file_id": "f", "mime_type": mime, "file_name": "x.bin", "file_size": 10}
+	}
+	for name, content := range map[string]map[string]any{
+		"voice":          voice(),
+		"audio":          {"audio": file("audio/mpeg")},
+		"video note":     {"video_note": map[string]any{"file_id": "f", "duration": 3, "length": 240}},
+		"audio document": {"document": file("audio/x-wav")},
+		"ogg document":   {"document": file("application/ogg")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			id := r.tg.push(friend, content)
+			r.start()
+
+			got := r.oneReply()
+			if got.text() != "Fixed text." || got.chat() != friend || got.replyTo() != id {
+				t.Fatalf("reply = %+v, want the corrected text as an answer to %d", got, id)
+			}
+			reqs := r.stt.submitted()
+			if len(reqs) != 1 || reqs[0]["correct"] != true || reqs[0]["language"] != "ru" || sentAudio(t, reqs[0]) != audioRaw {
+				t.Fatalf("job request = %+v", reqs)
+			}
+		})
+	}
+}
+
+func TestStatusMessageComesFirstAndGoesBeforeTheReply(t *testing.T) {
+	r := newRig(t, nil)
+	id := r.tg.push(friend, voice())
+	r.start()
+	r.oneReply()
+
+	calls := r.tg.made("sendMessage", "sendChatAction", "deleteMessage")
+	first, last, beforeLast := calls[0], calls[len(calls)-1], calls[len(calls)-2]
+	if first.text() != textStatus || first.replyTo() != id {
+		t.Fatalf("first call = %+v, want the status as an answer to %d", first, id)
+	}
+	if !slices.ContainsFunc(calls, func(c apiCall) bool { return c.method == "sendChatAction" && c.params["action"] == "typing" }) {
+		t.Fatal("no typing action")
+	}
+	if beforeLast.method != "deleteMessage" || beforeLast.params["message_id"] != float64(5001) || last.text() != "Fixed text." {
+		t.Fatalf("the end of the flow = %+v, %+v; want delete, then the reply", beforeLast, last)
+	}
+}
+
+func TestJobOutcomes(t *testing.T) {
+	withStatus := func(status string) map[string]any {
+		return map[string]any{"status": "done", "text": "raw text", "correction": map[string]any{"status": status}}
+	}
+	raw := "raw text\n\n" + textUncorrected
+	for name, c := range map[string]struct {
+		job  map[string]any
+		want string
+	}{
+		"correction failed":      {withStatus("failed"), raw},
+		"correction unavailable": {withStatus("unavailable"), raw},
+		"correction unknown":     {withStatus("something new"), raw},
+		"no correction field":    {map[string]any{"status": "done", "text": "raw text"}, raw},
+		"done but empty":         {corrected("raw text", " "), raw},
+		"no speech":              {map[string]any{"status": "done", "text": " ", "correction": map[string]any{"status": "skipped"}}, textNoSpeech},
+		"job failed":             {map[string]any{"status": "failed", "error": "worker returned 500"}, textFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.stt.status = answerJob(c.job)
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != c.want {
+				t.Fatalf("reply = %q, want %q", got, c.want)
+			}
+			r.statusGone()
+		})
+	}
+}
+
+func TestQueueFull(t *testing.T) {
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			r := newRig(t, nil)
+			r.stt.submit = func(w http.ResponseWriter, _ int) bool {
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(code)
+				return true
+			}
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != textBusy {
+				t.Fatalf("reply = %q", got)
+			}
+			if n := len(r.stt.submitted()); n != 1 {
+				t.Fatalf("%d submits, want 1", n)
+			}
+			r.statusGone()
+		})
+	}
+}
+
+func TestLostJobIsSentAgainOnce(t *testing.T) {
+	gone := func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
+	t.Run("second try works", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.stt.status = func(w http.ResponseWriter, id string, _ int) {
+			if id == "job-1" {
+				gone(w)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"done","text":"a","corrected_text":"A.","correction":{"status":"done"}}`))
+		}
+		r.tg.push(friend, voice())
+		r.start()
+		if got := r.oneReply().text(); got != "A." {
+			t.Fatalf("reply = %q", got)
+		}
+		reqs := r.stt.submitted()
+		if len(reqs) != 2 || sentAudio(t, reqs[1]) != audioRaw {
+			t.Fatalf("%d submits, want 2 with the same audio", len(reqs))
+		}
+	})
+	t.Run("lost twice", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { gone(w) }
+		r.tg.push(friend, voice())
+		r.start()
+		if got := r.oneReply().text(); got != textFailed {
+			t.Fatalf("reply = %q", got)
+		}
+		if n := len(r.stt.submitted()); n != 2 {
+			t.Fatalf("%d submits, want 2", n)
+		}
+		r.statusGone()
+	})
+}
+
+func TestShortServiceOutageIsWaitedOut(t *testing.T) {
+	r := newRig(t, nil)
+	done := answerJob(corrected("a", "A."))
+	r.stt.status = func(w http.ResponseWriter, id string, n int) {
+		if n <= 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		done(w, id, n)
+	}
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != "A." {
+		t.Fatalf("reply = %q", got)
+	}
+}
+
+func TestServiceDown(t *testing.T) {
+	r := newRig(t, nil)
+	r.stt.Close()
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != textFailed {
+		t.Fatalf("reply = %q", got)
+	}
+	r.statusGone()
+}
+
+func TestJobTimeout(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.JobTimeout = 40 * time.Millisecond })
+	r.stt.status = func(w http.ResponseWriter, _ string, _ int) { _, _ = w.Write([]byte(`{"status":"running"}`)) }
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != textTimeout {
+		t.Fatalf("reply = %q", got)
+	}
+	r.statusGone()
+}
+
+// refusedEarly checks that nothing was downloaded and go-stt was not called.
+func (r *rig) refusedEarly() {
+	r.t.Helper()
+	if c := r.tg.made("getFile", "download"); len(c) != 0 {
+		r.t.Fatalf("file calls: %+v", c)
+	}
+	if n := len(r.stt.submitted()); n != 0 {
+		r.t.Fatalf("%d jobs submitted", n)
+	}
+}
+
+func TestBigFileIsRefusedBeforeDownload(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.push(friend, map[string]any{"audio": map[string]any{"file_id": "f", "file_size": maxFileBytes + 1}})
+	r.start()
+	if got := r.oneReply().text(); got != textTooBig {
+		t.Fatalf("reply = %q", got)
+	}
+	r.refusedEarly()
+}
+
+func TestBigFileOfUnknownSize(t *testing.T) {
+	unsized := map[string]any{"audio": map[string]any{"file_id": "f"}}
+	t.Run("telegram refuses", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+			if method != "getFile" {
+				return false
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: file is too big"}`))
+			return true
+		})
+		r.tg.push(friend, unsized)
+		r.start()
+		if got := r.oneReply().text(); got != textTooBig {
+			t.Fatalf("reply = %q", got)
+		}
+		if len(r.tg.made("download")) != 0 || len(r.stt.submitted()) != 0 {
+			t.Fatal("the file was downloaded or sent on")
+		}
+	})
+	t.Run("download is cut off", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+			if method == "getFile" {
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"file_path":"a"}}`))
+				return true
+			}
+			if method == "download" {
+				w.(http.Flusher).Flush() // no Content-Length
+				_, _ = w.Write(make([]byte, maxFileBytes+1))
+				return true
+			}
+			return false
+		})
+		r.tg.push(friend, unsized)
+		r.start()
+		if got := r.oneReply().text(); got != textTooBig {
+			t.Fatalf("reply = %q", got)
+		}
+		if len(r.stt.submitted()) != 0 {
+			t.Fatal("the file was sent on")
+		}
+	})
+}
+
+func TestAudioLengthLimit(t *testing.T) {
+	limit := func(c *Config) { c.MaxAudio = 10 * time.Minute }
+	for _, kind := range []string{"voice", "audio", "video_note"} {
+		t.Run(kind+" over", func(t *testing.T) {
+			r := newRig(t, limit)
+			r.tg.push(friend, map[string]any{kind: map[string]any{"file_id": "f", "duration": 601}})
+			r.start()
+			if got := r.oneReply().text(); got != "Запись слишком длинная: я принимаю до 10 минут. Пришлите запись покороче или частями." {
+				t.Fatalf("reply = %q", got)
+			}
+			r.refusedEarly()
+		})
+	}
+	t.Run("at the limit", func(t *testing.T) {
+		r := newRig(t, limit)
+		r.tg.push(friend, map[string]any{"voice": map[string]any{"file_id": "f", "duration": 600}})
+		r.start()
+		if got := r.oneReply().text(); got != "Fixed text." {
+			t.Fatalf("reply = %q", got)
+		}
+	})
+}
+
+func TestOtherMessagesGetHelp(t *testing.T) {
+	for name, content := range map[string]map[string]any{
+		"start command":  {"text": "/start"},
+		"video document": {"document": map[string]any{"file_id": "f", "mime_type": "video/mp4"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.tg.push(friend, content)
+			r.start()
+			if got := r.oneReply().text(); got != textHelp {
+				t.Fatalf("reply = %q", got)
+			}
+			r.refusedEarly()
+		})
+	}
+}
+
+// settled waits until the bot has taken every pushed update.
+func (r *rig) settled() {
+	r.t.Helper()
+	r.tg.mu.Lock()
+	want := float64(9000 + len(r.tg.updates) + 1)
+	r.tg.mu.Unlock()
+	r.waitFor("all updates", func() bool {
+		calls := r.tg.made("getUpdates")
+		return len(calls) > 0 && calls[len(calls)-1].params["offset"] == want
+	})
+}
+
+func TestStrangerIsRefusedAndNothingIsFetched(t *testing.T) {
+	for name, change := range map[string]func(*Config){
+		"not on the list": nil,
+		"empty list":      func(c *Config) { c.AllowedChats = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, change)
+			for range 3 {
+				r.tg.push(stranger, voice())
+			}
+			r.start()
+			r.settled()
+			got := r.tg.made("sendMessage")
+			if len(got) != 1 || got[0].chat() != stranger || got[0].text() != fmt.Sprintf(textRefusal, stranger) {
+				t.Fatalf("messages = %+v, want one refusal with the chat's own id", got)
+			}
+			r.refusedEarly()
+		})
+	}
+}
+
+func TestStrangerIsRefusedAgainAfterAnHour(t *testing.T) {
+	r := newRig(t, nil)
+	calls := 0
+	r.bot.now = func() time.Time { // the third message comes an hour after the first
+		calls++
+		return time.Unix(0, 0).Add([]time.Duration{0, 59 * time.Minute, time.Hour}[calls-1])
+	}
+	for range 3 {
+		r.tg.push(stranger, voice())
+	}
+	r.start()
+	r.settled()
+	if n := len(r.tg.made("sendMessage")); n != 2 {
+		t.Fatalf("%d refusals, want 2", n)
+	}
+	r.refusedEarly()
+}
+
+func TestGroupsAreIgnored(t *testing.T) {
+	r := newRig(t, nil)
+	// Even with the id of an allowed chat: only the private type counts.
+	for _, kind := range []string{"group", "supergroup", "channel", ""} {
+		r.tg.pushFrom(friend, kind, voice())
+	}
+	r.start()
+	r.settled()
+	if got := r.tg.made("sendMessage", "sendChatAction"); len(got) != 0 {
+		t.Fatalf("the bot answered: %+v", got)
+	}
+	r.refusedEarly()
+}
+
+func TestLongReplyIsSplit(t *testing.T) {
+	r := newRig(t, nil)
+	text := strings.TrimSpace(strings.Repeat("Слово 😀 и ещё слова. ", 500))
+	r.stt.status = answerJob(corrected("raw", text))
+	id := r.tg.push(friend, voice())
+	r.start()
+	r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
+
+	got := r.tg.replies()
+	if len(got) != 3 {
+		t.Fatalf("%d parts, want 3", len(got))
+	}
+	var joined []string
+	for i, c := range got {
+		if n := len(utf16.Encode([]rune(c.text()))); n > maxMessage {
+			t.Fatalf("part %d has %d units", i, n)
+		}
+		if want := map[bool]int64{true: id}[i == 0]; c.replyTo() != want {
+			t.Fatalf("part %d answers %d, want %d", i, c.replyTo(), want)
+		}
+		joined = append(joined, c.text())
+	}
+	if strings.Join(joined, " ") != text {
+		t.Fatal("the parts do not add up to the text")
+	}
+}
+
+func TestMarkupInTheTextIsSentAsIs(t *testing.T) {
+	r := newRig(t, nil)
+	const text = "2*2 _snake_case <b>tag</b> [link](x) `code` & \\ #tag"
+	r.stt.status = answerJob(corrected("raw", text))
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != text {
+		t.Fatalf("reply = %q, want it unchanged", got)
+	}
+	for _, c := range r.tg.made("sendMessage") {
+		for _, key := range []string{"parse_mode", "entities"} {
+			if _, ok := c.params[key]; ok {
+				t.Fatalf("sendMessage has %s", key)
+			}
+		}
+	}
+}
+
+func TestReplySurvivesTelegramErrors(t *testing.T) {
+	r := newRig(t, nil)
+	failed := 0
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "sendMessage" || n == 1 || n > 3 { // 1 is the status message
+			return false
+		}
+		failed++
+		w.WriteHeader([]int{http.StatusTooManyRequests, http.StatusBadGateway}[n-2])
+		_, _ = w.Write([]byte(`{"ok":false}`))
+		return true
+	})
+	r.tg.push(friend, voice())
+	r.start()
+	r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "reply_sent=true") })
+	got := r.tg.replies()
+	if len(got) != 3 || got[2].text() != "Fixed text." {
+		t.Fatalf("attempts = %+v, want the third to pass", got)
+	}
+}
+
+func TestRejectedTokenEndsTheBot(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, _ string, _ int) bool {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":401,"description":"Unauthorized"}`))
+		return true
+	})
+	err := r.bot.Run(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "getUpdates: http 401") || strings.Contains(err.Error(), testToken) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPollingGoesOnAfterErrors(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "getUpdates" || n > 3 {
+			return false
+		}
+		w.WriteHeader([]int{http.StatusConflict, http.StatusInternalServerError, http.StatusTooManyRequests}[n-1])
+		_, _ = w.Write([]byte(`{"ok":false}`))
+		return true
+	})
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != "Fixed text." {
+		t.Fatalf("reply = %q", got)
+	}
+}
+
+func TestUpdateOfUnexpectedShapeIsSkipped(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.push(friend, map[string]any{"voice": "not an object"})
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != "Fixed text." {
+		t.Fatalf("reply = %q", got)
+	}
+}
+
+func TestShutdownCleansUpAndConfirmsUpdates(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Workers = 1 })
+	r.stt.status = func(w http.ResponseWriter, _ string, _ int) { _, _ = w.Write([]byte(`{"status":"running"}`)) }
+	r.tg.push(friend, voice()) // taken by the only worker
+	r.tg.push(friend, voice()) // waits for it
+	r.start()
+	r.waitFor("a running job", func() bool { return len(r.stt.submitted()) == 1 && len(r.tg.made("sendChatAction")) > 0 })
+	if err := r.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.oneReply().text(); got != textRestart {
+		t.Fatalf("reply = %q", got)
+	}
+	r.statusGone()
+	// The first update is confirmed, the second stays with Telegram for the next start.
+	polls := r.tg.made("getUpdates")
+	if last := polls[len(polls)-1].params; last["offset"] != float64(9002) || last["timeout"] != float64(0) {
+		t.Fatalf("last getUpdates = %+v, want offset 9002 and timeout 0", last)
+	}
+}
+
+func TestShutdownLetsRunningWorkFinish(t *testing.T) {
+	r := newRig(t, nil)
+	r.bot.timing.drain = 5 * time.Second
+	release := make(chan struct{})
+	r.stt.status = func(w http.ResponseWriter, _ string, _ int) {
+		select {
+		case <-release:
+			_, _ = w.Write([]byte(`{"status":"done","text":"a","corrected_text":"A.","correction":{"status":"done"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"running"}`))
+		}
+	}
+	r.tg.push(friend, voice())
+	r.start()
+	r.waitFor("a running job", func() bool { return len(r.stt.submitted()) == 1 })
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	if err := r.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.oneReply().text(); got != "A." {
+		t.Fatalf("reply = %q", got)
+	}
+}
+
+// noLeaks fails if the log holds the token, a URL or anything about the user.
+func (r *rig) noLeaks() {
+	r.t.Helper()
+	log := r.log.String()
+	for _, s := range []string{
+		testToken, "TEST-token", "/bot", "://", "127.0.0.1", "secret_path", "secret_file", "secret_username",
+		"Secretname", "secret words", "Secret words", fmt.Sprint(friend), fmt.Sprint(stranger), audioRaw,
+	} {
+		if strings.Contains(log, s) {
+			r.t.Errorf("the log contains %q", s)
+		}
+	}
+	if r.t.Failed() {
+		r.t.Logf("log:\n%s", log)
+	}
+}
+
+func TestLogsHoldNoPrivateData(t *testing.T) {
+	r := newRig(t, nil)
+	r.stt.status = answerJob(corrected("secret words", "Secret words."))
+	doc := voice()["voice"].(map[string]any)
+	doc["file_name"] = "secret_file.ogg"
+	r.tg.push(friend, map[string]any{"document": doc, "caption": "secret words"})
+	r.tg.push(friend, map[string]any{"text": "secret words"})
+	r.tg.push(stranger, voice())
+	r.start()
+	r.settled()
+	r.waitFor("both messages", func() bool { return strings.Count(r.log.String(), "message handled") == 2 })
+	_ = r.stop()
+	if !strings.Contains(r.log.String(), "outcome=corrected") || !strings.Contains(r.log.String(), "chat refused") {
+		t.Fatalf("the log misses the expected lines:\n%s", r.log)
+	}
+	r.noLeaks()
+}
+
+func TestTransportErrorsDoNotLeak(t *testing.T) {
+	hangUp := func(w http.ResponseWriter) {
+		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			_ = c.Close()
+		}
+	}
+	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
+		t.Run(broken, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+				if method != broken || (broken == "getUpdates" && n > 2) {
+					return false
+				}
+				hangUp(w)
+				return true
+			})
+			r.tg.push(friend, voice())
+			r.start()
+			r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
+			_ = r.stop()
+			if !strings.Contains(r.log.String(), "telegram "+broken+": connection") {
+				t.Fatalf("the forced error is not in the log:\n%s", r.log)
+			}
+			r.noLeaks()
+		})
+	}
+	t.Run("stt", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { hangUp(w) }
+		r.tg.push(friend, voice())
+		r.start()
+		r.oneReply()
+		if !strings.Contains(r.log.String(), "stt job: connection") {
+			t.Fatalf("the forced error is not in the log:\n%s", r.log)
+		}
+		r.noLeaks()
+	})
+}
+
+func TestRedirectIsNotFollowed(t *testing.T) {
+	r := newRig(t, nil)
+	var followed atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed.Add(1) }))
+	defer other.Close()
+	r.tg.setHook(func(w http.ResponseWriter, req *http.Request, method string, _ int) bool {
+		if method != "download" {
+			return false
+		}
+		http.Redirect(w, req, other.URL+"/elsewhere", http.StatusFound)
+		return true
+	})
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != textFailed {
+		t.Fatalf("reply = %q", got)
+	}
+	if followed.Load() != 0 {
+		t.Fatal("the redirect was followed")
+	}
+}
+
+func TestNothingIsWrittenToDisk(t *testing.T) {
+	r := newRig(t, nil)
+	dir := t.TempDir()
+	for _, v := range []string{"TMPDIR", "HOME", "XDG_CACHE_HOME"} {
+		t.Setenv(v, dir)
+	}
+	t.Chdir(dir)
+	r.tg.push(friend, voice())
+	r.start()
+	r.oneReply()
+	_ = r.stop()
+	_ = filepath.WalkDir(dir, func(path string, _ fs.DirEntry, _ error) error {
+		if path != dir {
+			t.Errorf("found %s", path)
+		}
+		return nil
+	})
+}
