@@ -16,9 +16,13 @@ RUN go build -trimpath -ldflags "-s -w \
     -X github.com/selivanov-tech/go-stt/internal/buildinfo.Commit=$APP_VERSION \
     -X github.com/selivanov-tech/go-stt/internal/buildinfo.BuildTime=$BUILD_TIME" \
     -o /out/go-stt ./cmd/server
+RUN go build -trimpath -ldflags "-s -w" -o /out/tg-bot ./cmd/tg-bot
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/go-stt /go-stt
+# The Telegram bot is a second program in the same image: run it as its own container
+# with the entrypoint /tg-bot and the health check off (it opens no port).
+COPY --from=build /out/tg-bot /tg-bot
 USER 65532:65532
 EXPOSE 8080
 # STT_ADDR is not set here: the default is loopback, so whoever runs the container

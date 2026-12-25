@@ -222,6 +222,14 @@ TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
 - **Privacy.** Audio stays in memory. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
 - **Shutdown.** `SIGTERM` gives running work 4 s, then removes the temporary messages and asks those users to send the recording again. It takes up to 9 s in all.
 
+The service image holds the bot too, as `/tg-bot`. It runs in its own container, with the health check off, because that check asks go-stt:
+
+```bash
+docker run --rm --entrypoint /tg-bot --no-healthcheck --env-file <file with TGBOT_* settings> go-stt:<commit>
+```
+
+Token files must be readable by uid 65532, the user of the image.
+
 Only one process may poll with a token: a second one, or a webhook, gets `409` from Telegram.
 
 ## Test and lint
