@@ -25,6 +25,7 @@ help:
 	@echo "make server  - run the go service only (expects a worker at STT_WORKER_URL)"
 	@echo "make build   - build bin/go-stt"
 	@echo "make test    - go test ./..."
+	@echo "make image   - build the linux/amd64 service image from the working tree"
 	@echo "make lint    - golangci-lint run (install: brew install golangci-lint)"
 	@echo ""
 	@echo "local models: in ../py-stt run 'make sync-local' once (MLX Whisper + Parakeet)"
@@ -69,11 +70,19 @@ logs:
 	tail -n 100 -f "$(LOG_FILE)"
 
 test:
-	go test ./...
+	go test -race ./...
 
 lint:
 	@command -v golangci-lint >/dev/null 2>&1 || { echo "golangci-lint not found — install: brew install golangci-lint"; exit 1; }
 	golangci-lint run
+
+.PHONY: image
+IMAGE_VERSION ?= $(shell git rev-parse HEAD)
+image:
+	docker build --platform linux/amd64 \
+		--build-arg APP_VERSION=$(IMAGE_VERSION) \
+		--build-arg BUILD_TIME=$$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+		-t go-stt:$(IMAGE_VERSION) .
 
 clean:
 	rm -rf bin

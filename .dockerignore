@@ -1,0 +1,5 @@
+# Allow only what the build needs, so secrets and local files never enter it.
+*
+!go.mod
+!cmd
+!internal
