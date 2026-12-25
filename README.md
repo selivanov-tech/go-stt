@@ -120,7 +120,7 @@ curl https://openrouter.ai/api/v1/endpoints/zdr
 
 ### Limits
 
-`STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is shutting down.
+`STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. A steady stream of sync calls can therefore keep jobs waiting. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is shutting down.
 
 A request keeps its place until its correction ends, but gives the transcription slot back before the LLM call. So the two settings together also bound the parallel LLM calls and the memory: each admitted request can hold up to 32 MiB of audio, and the default of 256 is meant for a personal machine, not for a small server. A value that is not a number stops the service at start.
 

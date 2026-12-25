@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -28,8 +29,15 @@ import (
 
 const (
 	maxRequestBytes   = 32 << 20 // 32 MiB: generous for inline base64 audio
-	bodyReadTimeout   = time.Minute
+	maxErrorBytes     = 2 << 10
 	retryAfterSeconds = "30"
+)
+
+// A client that stops sending or stops reading is cut off after this long. Variables,
+// so tests can shorten them.
+var (
+	bodyReadTimeout      = time.Minute
+	responseWriteTimeout = time.Minute
 )
 
 type Server struct {
@@ -97,18 +105,21 @@ func (r transcribeRequest) hasAudio() bool {
 	return r.AudioURL != "" || r.AudioPath != "" || r.AudioBase64 != ""
 }
 
-func decodeTranscribe(w http.ResponseWriter, r *http.Request) (transcribeRequest, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+// decodeTranscribe reads the body to its end. The decoder stops at the closing brace,
+// and net/http would wait for the rest of an unfinished body before every answer.
+func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
 	var req transcribeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return req, false
+	err := json.NewDecoder(body).Decode(&req)
+	_, restErr := io.Copy(io.Discard, body)
+	switch {
+	case err != nil:
+		return req, fmt.Errorf("invalid json: %w", err)
+	case restErr != nil:
+		return req, fmt.Errorf("unfinished body: %w", restErr)
+	case !req.hasAudio():
+		return req, errors.New("one of audio_path, audio_url, audio_base64 is required")
 	}
-	if !req.hasAudio() {
-		writeError(w, http.StatusBadRequest, "one of audio_path, audio_url, audio_base64 is required")
-		return req, false
-	}
-	return req, true
+	return req, nil
 }
 
 func (s *Server) engineFor(spec string) engine.Engine {
@@ -175,6 +186,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ticket.Leave()
 	out, err := s.transcribe(r.Context(), ticket, "sync", req, func() {})
+	ticket.Leave() // before the answer: a client that does not read it must not hold the place
 	if err != nil {
 		writeError(w, syncErrorCode(err), err.Error())
 		return
@@ -207,7 +219,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			s.store.Put(job.Job{ID: id, Status: job.StatusRunning, Engine: engName})
 		})
 		if err != nil {
-			s.store.Put(job.Job{ID: id, Status: job.StatusFailed, Engine: engName, Error: err.Error()})
+			s.store.Put(job.Job{ID: id, Status: job.StatusFailed, Engine: engName, Error: clip(err.Error())})
 			return
 		}
 		s.store.Put(job.Job{
@@ -235,27 +247,29 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 // admit takes a place for the request and reads its body. With no place free it
 // answers 429 at once and keeps nothing of the body in memory.
 func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority) (transcribeRequest, *limit.Ticket, bool) {
-	// A stalled upload must not hold its place for long. A writer without deadlines
-	// (a test recorder) returns an error here, and that is fine.
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
-	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	// A stalled upload must not hold its place for long. net/http lifts the deadline at
+	// the end of the body; for a body that never ends it must stay, because net/http
+	// reads the rest once more before it sends the answer.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	body := http.MaxBytesReader(w, r.Body, maxRequestBytes)
 
 	ticket, err := s.gate.Enter(p)
 	if err != nil {
 		slog.Warn("request refused", "reason", "queue_full")
 		// Read the body to its end: a client still sending it could see a broken
 		// connection instead of the answer.
-		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		_, _ = io.Copy(io.Discard, body)
 		w.Header().Set("Retry-After", retryAfterSeconds)
 		writeError(w, http.StatusTooManyRequests, "too many requests waiting, try again later")
 		return transcribeRequest{}, nil, false
 	}
-	req, ok := decodeTranscribe(w, r)
-	if !ok {
+	req, err := decodeTranscribe(body)
+	if err != nil {
 		ticket.Leave()
+		writeError(w, http.StatusBadRequest, err.Error())
+		return req, nil, false
 	}
-	return req, ticket, ok
+	return req, ticket, true
 }
 
 // transcription is the answer of both routes. Result.Text stays the raw text.
@@ -348,11 +362,21 @@ func newID() string {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
+	// net/http lifts this deadline after the answer.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteTimeout))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]string{"error": msg})
+	writeJSON(w, code, map[string]string{"error": clip(msg)})
+}
+
+// clip bounds an error text: it can repeat a field of the request in full.
+func clip(msg string) string {
+	if len(msg) <= maxErrorBytes {
+		return msg
+	}
+	return strings.ToValidUTF8(msg[:maxErrorBytes], "") + "… (cut)"
 }
