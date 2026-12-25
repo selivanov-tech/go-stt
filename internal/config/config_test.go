@@ -158,6 +158,8 @@ func TestLoadTokens(t *testing.T) {
 		{"file", "", good, 1, false},
 		{"both", "bot:" + token, good, 0, true},
 		{"no such file", "", filepath.Join(dir, "absent"), 0, true},
+		{"pair instead of a path", "", "bot:" + token, 0, true},
+		{"directory", "", dir, 0, true},
 		{"empty file", "", file("empty", "\n"), 0, true},
 		{"short token in a file", "", file("short", "bot:"+token[1:]), 0, true},
 		{"short token", "bot:" + token[1:], "", 0, true},
@@ -174,8 +176,28 @@ func TestLoadTokens(t *testing.T) {
 			if (err != nil) != tc.wantErr || c.Tokens.Len() != tc.want {
 				t.Fatalf("Validate() = %v with %d consumers; want error %v, %d consumers", err, c.Tokens.Len(), tc.wantErr, tc.want)
 			}
-			if err != nil && strings.Contains(err.Error(), token[1:]) {
-				t.Fatalf("the error holds a token: %v", err)
+			if err != nil && (strings.Contains(err.Error(), token[1:]) || strings.Contains(err.Error(), dir)) {
+				t.Fatalf("the error repeats the value of the setting: %v", err)
+			}
+		})
+	}
+}
+
+// A secret can land in the wrong variable, so no start error repeats a value.
+func TestStartErrorsDoNotRepeatValues(t *testing.T) {
+	secret := strings.Repeat("a1", 32)
+	for _, key := range []string{
+		"STT_PROFILE", "STT_ADDR", "STT_QUEUE_WORKERS", "STT_QUEUE_BUFFER",
+		"STT_TOKENS", "STT_TOKENS_FILE", "STT_CORRECT_BASE_URL",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, secret)
+			err := Load().Validate()
+			if err == nil {
+				t.Fatal("the value must be refused")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("the error repeats the value: %v", err)
 			}
 		})
 	}

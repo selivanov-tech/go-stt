@@ -129,7 +129,7 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:8080/v1/engines
 
 With tokens set, every `/v1/*` path needs one. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer`, before the body is read and before a place in the queue is taken. `/healthz` and `/version` stay open.
 
-A name is 1 to 32 of `a-z`, `0-9` and `-`. A token is 32 characters or longer: letters, digits, `-._~+/`, and `=` only at the end. The service refuses to start when an entry breaks these rules, a name or a token repeats, both variables are set, the file cannot be read or is empty, or `STT_ADDR` is not a loopback address (`127.0.0.0/8`, `::1`, `localhost`) and there are no tokens. Tokens are read at start: to change one, restart the service.
+A name is 1 to 32 of `a-z`, `0-9` and `-`. A token is 32 characters or longer: letters, digits, `-._~+/`, and `=` only at the end. The service refuses to start when an entry breaks these rules, a name or a token repeats, both variables are set, the file cannot be read or is empty, or `STT_ADDR` is not a loopback address (`127.0.0.0/8`, `::1`, `localhost`) and there are no tokens. Tokens are read at start: to change one, restart the service. The user the service runs as must be able to read the file; in the image that is uid 65532, not root.
 
 The log names the consumer of each request (`consumer=bot`), never the token. Jobs are not tied to a consumer: anyone with a valid token who knows a job id can read that job.
 

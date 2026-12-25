@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/auth"
@@ -81,7 +82,8 @@ func Load() Config {
 // MaxInFlight is how many requests exist at once: running, waiting and being corrected.
 func (c Config) MaxInFlight() int { return c.QueueWorkers + c.QueueBuffer }
 
-// Validate reports config that would be unsafe to run. Call it before start.
+// Validate reports config that would be unsafe to run. Call it before start. Its errors
+// name the variable, not the value: a secret can land in the wrong one.
 func (c Config) Validate() error {
 	if c.loadErr != nil {
 		return c.loadErr
@@ -99,7 +101,7 @@ func (c Config) Validate() error {
 	switch c.Profile {
 	case ProfileLocal, ProfileProduction:
 	default:
-		return fmt.Errorf("unknown profile %q (use local|production)", c.Profile)
+		return errors.New("STT_PROFILE must be local or production")
 	}
 	durable := c.Store == "sqlite" || c.Store == "postgres"
 	if c.requiresDurableStore() && !durable {
@@ -134,7 +136,7 @@ func loadTokens() (auth.Tokens, error) {
 		source = "STT_TOKENS_FILE"
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return auth.Tokens{}, fmt.Errorf("STT_TOKENS_FILE: %w", err)
+			return auth.Tokens{}, errors.New("STT_TOKENS_FILE: " + readFailure(err))
 		}
 		list = string(data)
 	case list == "":
@@ -145,6 +147,16 @@ func loadTokens() (auth.Tokens, error) {
 		return auth.Tokens{}, fmt.Errorf("%s: %w", source, err)
 	}
 	return tokens, nil
+}
+
+// readFailure is the system's reason without the path: the setting can hold a token
+// that was put there by mistake.
+func readFailure(err error) string {
+	var reason syscall.Errno
+	if errors.As(err, &reason) {
+		return reason.Error()
+	}
+	return "the file cannot be read"
 }
 
 func (c Config) requiresDurableStore() bool {
