@@ -1,7 +1,10 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,7 +26,7 @@ func TestValidate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Config{Profile: tc.profile, Store: tc.store}
+			c := Config{Addr: "127.0.0.1:8080", Profile: tc.profile, Store: tc.store}
 			if err := c.Validate(); (err != nil) != tc.wantErr {
 				t.Fatalf("Validate() err = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -106,5 +109,74 @@ func TestLoadCorrection(t *testing.T) {
 	t.Setenv("STT_CORRECT_BASE_URL", "openrouter.ai/api/v1")
 	if err := Load().Validate(); err == nil {
 		t.Fatal("a base URL without a scheme must be refused")
+	}
+}
+
+func TestAddressWithoutTokens(t *testing.T) {
+	loopback := map[string]bool{
+		"127.0.0.1:8080": true, "127.1.2.3:8080": true, "[::1]:8080": true, "localhost:8080": true, "LocalHost:8080": true,
+
+		"0.0.0.0:8080": false, ":8080": false, "[::]:8080": false, "192.168.1.5:8080": false, "10.0.0.1:8080": false,
+		"example.com:8080": false, "localhost.example.com:8080": false, "127.0.0.1.example.com:8080": false,
+		"": false, "127.0.0.1": false,
+	}
+	for addr, want := range loopback {
+		t.Setenv("STT_TOKENS", "")
+		t.Setenv("STT_TOKENS_FILE", "")
+		c := Load()
+		c.Addr = addr // Load would turn an empty address into the default
+		if err := c.Validate(); (err == nil) != want {
+			t.Errorf("%q without tokens: err = %v, want a start: %v", addr, err, want)
+		}
+		t.Setenv("STT_TOKENS", "bot:"+strings.Repeat("a", 32))
+		c = Load()
+		c.Addr = addr
+		if err := c.Validate(); err != nil {
+			t.Errorf("%q with a token: %v", addr, err)
+		}
+	}
+}
+
+func TestLoadTokens(t *testing.T) {
+	token := strings.Repeat("a", 32)
+	dir := t.TempDir()
+	file := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := file("good", "# consumers\nbot:"+token+"\n")
+	cases := []struct {
+		name, list, path string
+		want             int
+		wantErr          bool
+	}{
+		{"none", "", "", 0, false},
+		{"environment", "bot:" + token, "", 1, false},
+		{"file", "", good, 1, false},
+		{"both", "bot:" + token, good, 0, true},
+		{"no such file", "", filepath.Join(dir, "absent"), 0, true},
+		{"empty file", "", file("empty", "\n"), 0, true},
+		{"short token in a file", "", file("short", "bot:"+token[1:]), 0, true},
+		{"short token", "bot:" + token[1:], "", 0, true},
+		{"name repeats", "bot:" + token + ",bot:" + token + "b", "", 0, true},
+		{"only a comma", ",", "", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STT_ADDR", "")
+			t.Setenv("STT_TOKENS", tc.list)
+			t.Setenv("STT_TOKENS_FILE", tc.path)
+			c := Load()
+			err := c.Validate()
+			if (err != nil) != tc.wantErr || c.Tokens.Len() != tc.want {
+				t.Fatalf("Validate() = %v with %d consumers; want error %v, %d consumers", err, c.Tokens.Len(), tc.wantErr, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), token[1:]) {
+				t.Fatalf("the error holds a token: %v", err)
+			}
+		})
 	}
 }

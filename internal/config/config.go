@@ -3,11 +3,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/selivanov-tech/go-stt/internal/auth"
 )
 
 type Profile string
@@ -42,12 +45,15 @@ type Config struct {
 	CorrectTimeout   time.Duration // cap for one LLM call
 	CorrectProviders []string      // upstream providers allowed to serve the model; empty means any
 
-	loadErr error // a limit that could not be read; reported by Validate
+	Tokens auth.Tokens // consumers of /v1/*; empty means no authentication
+
+	loadErr error // a setting that could not be read; reported by Validate
 }
 
 func Load() Config {
 	workers, workersErr := intSetting("STT_QUEUE_WORKERS", 2, 1)
 	buffer, bufferErr := intSetting("STT_QUEUE_BUFFER", 256, 0)
+	tokens, tokensErr := loadTokens()
 	return Config{
 		Addr:            getenv("STT_ADDR", "127.0.0.1:8080"),
 		Profile:         Profile(getenv("STT_PROFILE", "local")),
@@ -67,7 +73,8 @@ func Load() Config {
 		CorrectTimeout:   durationDefault(getenv("STT_CORRECT_TIMEOUT", ""), DefaultCorrectTimeout),
 		CorrectProviders: splitList(os.Getenv("STT_CORRECT_PROVIDERS")),
 
-		loadErr: errors.Join(workersErr, bufferErr),
+		Tokens:  tokens,
+		loadErr: errors.Join(workersErr, bufferErr, tokensErr),
 	}
 }
 
@@ -78,6 +85,10 @@ func (c Config) MaxInFlight() int { return c.QueueWorkers + c.QueueBuffer }
 func (c Config) Validate() error {
 	if c.loadErr != nil {
 		return c.loadErr
+	}
+	if c.Tokens.Len() == 0 && !isLoopback(c.Addr) {
+		return errors.New("STT_ADDR is not a loopback address, so the API needs tokens: " +
+			"set STT_TOKENS or STT_TOKENS_FILE, or listen on 127.0.0.1")
 	}
 	if c.CorrectBaseURL != "" {
 		u, err := url.Parse(c.CorrectBaseURL)
@@ -99,6 +110,41 @@ func (c Config) Validate() error {
 		)
 	}
 	return nil
+}
+
+// isLoopback says whether only this machine can reach the listen address. It never
+// asks DNS: any host name except localhost counts as open to others.
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// loadTokens reads the consumers. A setting that is present but unusable is an
+// error, never "no authentication".
+func loadTokens() (auth.Tokens, error) {
+	list, path := os.Getenv("STT_TOKENS"), os.Getenv("STT_TOKENS_FILE")
+	source := "STT_TOKENS"
+	switch {
+	case list != "" && path != "":
+		return auth.Tokens{}, errors.New("set STT_TOKENS or STT_TOKENS_FILE, not both")
+	case path != "":
+		source = "STT_TOKENS_FILE"
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return auth.Tokens{}, fmt.Errorf("STT_TOKENS_FILE: %w", err)
+		}
+		list = string(data)
+	case list == "":
+		return auth.Tokens{}, nil
+	}
+	tokens, err := auth.Parse(list)
+	if err != nil {
+		return auth.Tokens{}, fmt.Errorf("%s: %w", source, err)
+	}
+	return tokens, nil
 }
 
 func (c Config) requiresDurableStore() bool {

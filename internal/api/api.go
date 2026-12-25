@@ -77,10 +77,14 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /version", s.handleVersion)
-	mux.HandleFunc("GET /v1/engines", s.handleEngines)
-	mux.HandleFunc("POST /v1/transcribe", s.handleSync)
-	mux.HandleFunc("POST /v1/jobs", s.handleSubmit)
-	mux.HandleFunc("GET /v1/jobs/{id}", s.handleJob)
+
+	// The handlers live only behind the check, so no spelling of a path avoids it.
+	v1 := http.NewServeMux()
+	v1.HandleFunc("GET /v1/engines", s.handleEngines)
+	v1.HandleFunc("POST /v1/transcribe", s.handleSync)
+	v1.HandleFunc("POST /v1/jobs", s.handleSubmit)
+	v1.HandleFunc("GET /v1/jobs/{id}", s.handleJob)
+	mux.Handle("/v1/", s.authenticate(v1))
 	return mux
 }
 
@@ -191,7 +195,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ticket.Leave()
-	out, err := s.transcribe(r.Context(), ticket, "sync", req, func() {})
+	out, err := s.transcribe(r.Context(), ticket, origin(r, "sync"), req, func() {})
 	ticket.Leave() // before the answer: a client that does not read it must not hold the place
 	if err != nil {
 		writeError(w, syncErrorCode(err), err.Error())
@@ -216,12 +220,13 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newID()
+	from := origin(r, "job") // the job outlives the request
 	engName := s.engineFor(req.Engine).Name()
 	s.store.Put(job.Job{ID: id, Status: job.StatusQueued, Engine: engName})
 
 	err := s.queue.Submit(func(ctx context.Context) {
 		defer ticket.Leave()
-		out, err := s.transcribe(ctx, ticket, "job", req, func() {
+		out, err := s.transcribe(ctx, ticket, from, req, func() {
 			s.store.Put(job.Job{ID: id, Status: job.StatusRunning, Engine: engName})
 		})
 		if err != nil {
@@ -261,7 +266,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority)
 
 	ticket, err := s.gate.Enter(p)
 	if err != nil {
-		slog.Warn("request refused", "reason", "queue_full")
+		slog.Warn("request refused", append(origin(r, routeOf(p)), "reason", "queue_full")...)
 		// Read the body to its end: a client still sending it could see a broken
 		// connection instead of the answer.
 		_, _ = io.Copy(io.Discard, body)
@@ -286,12 +291,12 @@ type transcription struct {
 }
 
 // transcribe waits for a slot, runs the engine, frees the slot and corrects the text
-// if asked. It writes one log line: numbers and states only, never text, audio or
+// if asked. It writes one log line that starts with from (see origin): numbers and states only, never text, audio or
 // anything the client or an upstream service wrote.
-func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, route string, req transcribeRequest, started func()) (transcription, error) {
+func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, from []any, req transcribeRequest, started func()) (transcription, error) {
 	arrived := time.Now()
 	if err := ticket.Wait(ctx); err != nil {
-		slog.Warn("transcription", "route", route, "state", "failed", "reason", failureKind(err))
+		slog.Warn("transcription", append(from, "state", "failed", "reason", failureKind(err))...)
 		return transcription{}, err
 	}
 	waited := time.Since(arrived)
@@ -302,11 +307,7 @@ func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, route str
 	begin := time.Now()
 	res, err := s.engineFor(req.Engine).Transcribe(engineCtx, req.audio(), req.opts())
 	ticket.Done()
-	attrs := []any{
-		"route", route,
-		"wait_ms", waited.Milliseconds(),
-		"engine_ms", time.Since(begin).Milliseconds(),
-	}
+	attrs := append(from, "wait_ms", waited.Milliseconds(), "engine_ms", time.Since(begin).Milliseconds())
 	if err != nil {
 		slog.Warn("transcription", append(attrs, "state", "failed", "reason", failureKind(err))...)
 		return transcription{}, err

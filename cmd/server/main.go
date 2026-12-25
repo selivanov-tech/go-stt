@@ -69,6 +69,7 @@ func main() {
 			"running_limit", cfg.QueueWorkers,
 			"waiting_limit", cfg.QueueBuffer,
 			"correction", cfg.CorrectAPIKey != "",
+			"consumers", cfg.Tokens.Len(),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("listen failed", "err", err)

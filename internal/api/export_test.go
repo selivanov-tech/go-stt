@@ -12,3 +12,10 @@ func SetTimeouts(t *testing.T, read, write time.Duration) {
 	t.Cleanup(func() { bodyReadTimeout, responseWriteTimeout = oldRead, oldWrite })
 	bodyReadTimeout, responseWriteTimeout = read, write
 }
+
+// SetUnauthorizedDrainTimeout is SetTimeouts for a client without a valid token.
+func SetUnauthorizedDrainTimeout(t *testing.T, d time.Duration) {
+	old := unauthorizedDrainTimeout
+	t.Cleanup(func() { unauthorizedDrainTimeout = old })
+	unauthorizedDrainTimeout = d
+}
