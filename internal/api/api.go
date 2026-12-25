@@ -29,6 +29,7 @@ import (
 
 const (
 	maxRequestBytes   = 32 << 20 // 32 MiB: generous for inline base64 audio
+	maxFieldBytes     = 1 << 10  // engine, model and language
 	maxErrorBytes     = 2 << 10
 	retryAfterSeconds = "30"
 )
@@ -118,6 +119,11 @@ func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
 		return req, fmt.Errorf("unfinished body: %w", restErr)
 	case !req.hasAudio():
 		return req, errors.New("one of audio_path, audio_url, audio_base64 is required")
+	}
+	for name, value := range map[string]string{"engine": req.Engine, "model": req.Model, "language": req.Language} {
+		if len(value) > maxFieldBytes {
+			return req, fmt.Errorf("%s is longer than %d bytes", name, maxFieldBytes)
+		}
 	}
 	return req, nil
 }

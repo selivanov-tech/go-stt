@@ -108,18 +108,50 @@ func isTimeout(err error) bool {
 	return ok && ne.Timeout()
 }
 
+// The job store keeps the engine name of every job, so an unbounded one fills memory.
+func TestLongFieldsAreRefused(t *testing.T) {
+	workerCalls := make(chan struct{}, 10)
+	ts := startServer(t, config.Config{QueueWorkers: 1}, func(w http.ResponseWriter, r *http.Request) {
+		workerCalls <- struct{}{}
+		recognize(rawText)(w, r)
+	}, llmAnswer(fixedText))
+	for _, field := range []string{"engine", "model", "language"} {
+		for _, route := range routes {
+			body := func(n int) string {
+				value := strings.Repeat("x", n)
+				if field == "engine" {
+					value = "python:" + value[len("python:"):]
+				}
+				return fmt.Sprintf(`{"audio_base64":%q,%q:%q}`, audioB64, field, value)
+			}
+			code, _, out := post(t, ts.URL+route, body(1025))
+			if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, field) || out["job_id"] != nil {
+				t.Errorf("%s %s of 1025 bytes = %d %v, want 400 that names the field", route, field, code, out)
+			}
+			if len(workerCalls) != 0 {
+				t.Errorf("%s %s of 1025 bytes reached the worker", route, field)
+			}
+			result(t, ts.URL, route, body(1024))
+			<-workerCalls
+		}
+	}
+}
+
 func TestErrorDoesNotRepeatLongFields(t *testing.T) {
 	const limit = 4 << 10
 	long := strings.Repeat("9", 1<<20)
-	ts := startServer(t, config.Config{QueueWorkers: 1}, recognize(rawText), llmAnswer(fixedText))
-	unknownEngine := `{"audio_base64":"` + audioB64 + `","engine":"` + long + `"}`
-	for name, body := range map[string]string{"engine": unknownEngine, "bad type": `{"language":` + long + `}`} {
+	ts := startServer(t, config.Config{QueueWorkers: 1}, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.Copy(w, r.Body) // a worker error that repeats the request
+	}, llmAnswer(fixedText))
+	longPath := `{"audio_path":"` + long + `"}`
+	for name, body := range map[string]string{"worker error": longPath, "bad type": `{"language":` + long + `}`} {
 		_, _, out := post(t, ts.URL+"/v1/transcribe", body)
 		if msg, _ := out["error"].(string); msg == "" || len(msg) > limit {
 			t.Errorf("%s: the error has %d bytes, want 1 to %d", name, len(msg), limit)
 		}
 	}
-	_, _, submitted := post(t, ts.URL+"/v1/jobs", unknownEngine)
+	_, _, submitted := post(t, ts.URL+"/v1/jobs", longPath)
 	if msg, _ := waitJob(t, ts.URL, submitted["job_id"])["error"].(string); msg == "" || len(msg) > limit {
 		t.Errorf("job: the error has %d bytes, want 1 to %d", len(msg), limit)
 	}
