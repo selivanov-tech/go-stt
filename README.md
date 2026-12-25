@@ -209,6 +209,7 @@ TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
 | `TGBOT_TOKEN` / `TGBOT_TOKEN_FILE` | — | the bot token, or a file that holds it; set exactly one |
 | `TGBOT_ALLOWED_CHATS` | empty | comma-separated ids of private chats that get service; empty refuses everyone |
 | `TGBOT_STT_URL` | `http://127.0.0.1:8080` | go-stt base URL |
+| `TGBOT_STT_TOKEN` / `TGBOT_STT_TOKEN_FILE` | — | bearer token for go-stt, or a file that holds it; set at most one; without it no `Authorization` header is sent |
 | `TGBOT_LANGUAGE` | `ru` | language sent with every job |
 | `TGBOT_WORKERS` | `2` | messages handled at once (1–8); more wait at Telegram |
 | `TGBOT_JOB_TIMEOUT` | `30m` | cap for one recording (Go duration) |
@@ -217,6 +218,7 @@ TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
 - **Access.** Private chats only. A chat outside the list gets one refusal per hour with its own chat id, and nothing it sent is downloaded. To add a person, let them write to the bot and put the id they see on the list. Groups are ignored.
 - **Input.** Voice notes, audio files, video notes, and documents of type `audio/*` or `application/ogg`, up to 20 MB (the Bot API download limit).
 - **Reply.** Jobs are sent with `correct: true`. The bot answers with `corrected_text`; when correction is not `done`, it sends `text` with a note. Replies are plain text, split at 4096 characters. A `429` or `503` from the service becomes "try again in a minute"; a job lost in a service restart is sent again once.
+- **Service token.** Give the bot the token alone, without the consumer name. When go-stt answers `401`, the user gets the general error, nothing is retried, and the log shows `outcome=stt_unauthorized`.
 - **Privacy.** Audio stays in memory. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
 - **Shutdown.** `SIGTERM` gives running work 4 s, then removes the temporary messages and asks those users to send the recording again. It takes up to 9 s in all.
 
