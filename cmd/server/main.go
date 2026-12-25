@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/api"
+	"github.com/selivanov-tech/go-stt/internal/buildinfo"
 	"github.com/selivanov-tech/go-stt/internal/config"
 	"github.com/selivanov-tech/go-stt/internal/queue"
 	"github.com/selivanov-tech/go-stt/internal/store"
@@ -17,6 +19,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		if err := healthcheck(config.Load().Addr); err != nil {
+			fmt.Fprintln(os.Stderr, "unhealthy:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	cfg := config.Load()
@@ -43,10 +53,11 @@ func main() {
 		}
 	}
 
-	q := queue.NewInProc(cfg.QueueWorkers, cfg.QueueBuffer)
+	// Every admitted job gets a goroutine; the limit on transcriptions is in the API.
+	q := queue.NewInProc(cfg.MaxInFlight(), cfg.MaxInFlight())
 	srv := api.NewServer(cfg, q, st)
 
-	httpServer := &http.Server{Addr: cfg.Addr, Handler: srv.Routes()}
+	httpServer := &http.Server{Addr: cfg.Addr, Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 
 	go func() {
 		slog.Info("go-stt listening",
@@ -54,6 +65,10 @@ func main() {
 			"profile", cfg.Profile,
 			"default_engine", cfg.DefaultEngine,
 			"worker", cfg.WorkerURL,
+			"commit", buildinfo.Commit,
+			"running_limit", cfg.QueueWorkers,
+			"waiting_limit", cfg.QueueBuffer,
+			"correction", cfg.CorrectAPIKey != "",
 		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("listen failed", "err", err)

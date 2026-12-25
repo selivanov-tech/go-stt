@@ -7,35 +7,67 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
+	"github.com/selivanov-tech/go-stt/internal/buildinfo"
 	"github.com/selivanov-tech/go-stt/internal/config"
+	"github.com/selivanov-tech/go-stt/internal/correct"
 	"github.com/selivanov-tech/go-stt/internal/engine"
 	"github.com/selivanov-tech/go-stt/internal/job"
+	"github.com/selivanov-tech/go-stt/internal/limit"
 	"github.com/selivanov-tech/go-stt/internal/queue"
 	"github.com/selivanov-tech/go-stt/internal/store"
 )
 
-const maxRequestBytes = 32 << 20 // 32 MiB: generous for inline base64 audio
+const (
+	maxRequestBytes   = 32 << 20 // 32 MiB: generous for inline base64 audio
+	bodyReadTimeout   = time.Minute
+	retryAfterSeconds = "30"
+)
 
 type Server struct {
-	cfg   config.Config
-	queue queue.Queue
-	store store.Store
+	cfg       config.Config
+	queue     queue.Queue
+	store     store.Store
+	gate      *limit.Gate
+	corrector *correct.Corrector
 }
 
+// NewServer applies the limits of cfg to both routes. q must run a submitted task
+// without waiting for others (cfg.MaxInFlight workers), or a job waits twice.
 func NewServer(cfg config.Config, q queue.Queue, st store.Store) *Server {
 	if cfg.EngineTimeout <= 0 {
 		cfg.EngineTimeout = config.DefaultEngineTimeout
 	}
-	return &Server{cfg: cfg, queue: q, store: st}
+	if cfg.CorrectTimeout <= 0 {
+		cfg.CorrectTimeout = config.DefaultCorrectTimeout
+	}
+	return &Server{
+		cfg:   cfg,
+		queue: q,
+		store: st,
+		gate:  limit.New(cfg.QueueWorkers, cfg.QueueBuffer),
+		corrector: correct.New(correct.Config{
+			APIKey:    cfg.CorrectAPIKey,
+			Model:     cfg.CorrectModel,
+			BaseURL:   cfg.CorrectBaseURL,
+			Timeout:   cfg.CorrectTimeout,
+			Providers: cfg.CorrectProviders,
+		}),
+	}
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /version", s.handleVersion)
 	mux.HandleFunc("GET /v1/engines", s.handleEngines)
 	mux.HandleFunc("POST /v1/transcribe", s.handleSync)
 	mux.HandleFunc("POST /v1/jobs", s.handleSubmit)
@@ -50,6 +82,7 @@ type transcribeRequest struct {
 	Language    string `json:"language,omitempty"`
 	Engine      string `json:"engine,omitempty"`
 	Model       string `json:"model,omitempty"`
+	Correct     bool   `json:"correct,omitempty"`
 }
 
 func (r transcribeRequest) audio() engine.AudioRef {
@@ -136,37 +169,43 @@ func (s *Server) handleEngines(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
-	req, ok := decodeTranscribe(w, r)
+	req, ticket, ok := s.admit(w, r, limit.High)
 	if !ok {
 		return
 	}
-	eng := s.engineFor(req.Engine)
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.EngineTimeout)
-	defer cancel()
-
-	res, err := eng.Transcribe(ctx, req.audio(), req.opts())
+	defer ticket.Leave()
+	out, err := s.transcribe(r.Context(), ticket, "sync", req, func() {})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, syncErrorCode(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// syncErrorCode passes on the worker's verdict about the audio itself (unreadable,
+// too long). Everything else is a fault behind this service.
+func syncErrorCode(err error) int {
+	var we *engine.WorkerError
+	if errors.As(err, &we) && (we.Code == http.StatusBadRequest || we.Code == http.StatusRequestEntityTooLarge) {
+		return we.Code
+	}
+	return http.StatusBadGateway
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	req, ok := decodeTranscribe(w, r)
+	req, ticket, ok := s.admit(w, r, limit.Low)
 	if !ok {
 		return
 	}
-	eng := s.engineFor(req.Engine)
 	id := newID()
-	engName := eng.Name()
+	engName := s.engineFor(req.Engine).Name()
 	s.store.Put(job.Job{ID: id, Status: job.StatusQueued, Engine: engName})
 
-	audio, opts := req.audio(), req.opts()
 	err := s.queue.Submit(func(ctx context.Context) {
-		s.store.Put(job.Job{ID: id, Status: job.StatusRunning, Engine: engName})
-
-		res, err := eng.Transcribe(ctx, audio, opts)
+		defer ticket.Leave()
+		out, err := s.transcribe(ctx, ticket, "job", req, func() {
+			s.store.Put(job.Job{ID: id, Status: job.StatusRunning, Engine: engName})
+		})
 		if err != nil {
 			s.store.Put(job.Job{ID: id, Status: job.StatusFailed, Engine: engName, Error: err.Error()})
 			return
@@ -174,20 +213,123 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		s.store.Put(job.Job{
 			ID:               id,
 			Status:           job.StatusDone,
-			Engine:           res.Engine,
-			Model:            res.Model,
-			Text:             res.Text,
-			LatencyMS:        res.LatencyMS,
-			DetectedLanguage: res.DetectedLanguage,
-			AudioDurationS:   res.AudioDurationS,
-			Segments:         res.Segments,
+			Engine:           out.Engine,
+			Model:            out.Model,
+			Text:             out.Text,
+			CorrectedText:    out.CorrectedText,
+			Correction:       out.Correction,
+			LatencyMS:        out.LatencyMS,
+			DetectedLanguage: out.DetectedLanguage,
+			AudioDurationS:   out.AudioDurationS,
+			Segments:         out.Segments,
 		})
 	})
 	if err != nil {
+		ticket.Leave()
 		writeError(w, http.StatusServiceUnavailable, "queue unavailable: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": id, "status": job.StatusQueued})
+}
+
+// admit takes a place for the request and reads its body. With no place free it
+// answers 429 at once and keeps nothing of the body in memory.
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority) (transcribeRequest, *limit.Ticket, bool) {
+	// A stalled upload must not hold its place for long. A writer without deadlines
+	// (a test recorder) returns an error here, and that is fine.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
+	ticket, err := s.gate.Enter(p)
+	if err != nil {
+		slog.Warn("request refused", "reason", "queue_full")
+		// Read the body to its end: a client still sending it could see a broken
+		// connection instead of the answer.
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		writeError(w, http.StatusTooManyRequests, "too many requests waiting, try again later")
+		return transcribeRequest{}, nil, false
+	}
+	req, ok := decodeTranscribe(w, r)
+	if !ok {
+		ticket.Leave()
+	}
+	return req, ticket, ok
+}
+
+// transcription is the answer of both routes. Result.Text stays the raw text.
+type transcription struct {
+	engine.Result
+	CorrectedText string        `json:"corrected_text,omitempty"`
+	Correction    *correct.Info `json:"correction,omitempty"`
+}
+
+// transcribe waits for a slot, runs the engine, frees the slot and corrects the text
+// if asked. It writes one log line: numbers and states only, never text, audio or
+// anything the client or an upstream service wrote.
+func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, route string, req transcribeRequest, started func()) (transcription, error) {
+	arrived := time.Now()
+	if err := ticket.Wait(ctx); err != nil {
+		slog.Warn("transcription", "route", route, "state", "failed", "reason", failureKind(err))
+		return transcription{}, err
+	}
+	waited := time.Since(arrived)
+	started()
+
+	engineCtx, cancel := context.WithTimeout(ctx, s.cfg.EngineTimeout)
+	defer cancel()
+	begin := time.Now()
+	res, err := s.engineFor(req.Engine).Transcribe(engineCtx, req.audio(), req.opts())
+	ticket.Done()
+	attrs := []any{
+		"route", route,
+		"wait_ms", waited.Milliseconds(),
+		"engine_ms", time.Since(begin).Milliseconds(),
+	}
+	if err != nil {
+		slog.Warn("transcription", append(attrs, "state", "failed", "reason", failureKind(err))...)
+		return transcription{}, err
+	}
+
+	out := transcription{Result: res}
+	attrs = append(attrs, "state", "done", "audio_s", res.AudioDurationS, "chars", utf8.RuneCountInString(res.Text))
+	if req.Correct {
+		c := s.corrector.Correct(ctx, res.Text)
+		out.CorrectedText, out.Correction = c.Text, &c.Info
+		attrs = append(attrs, "correction", c.Info.Status, "correction_ms", c.Info.LatencyMS)
+		if c.Failure != "" {
+			attrs = append(attrs, "correction_reason", c.Failure)
+		}
+		if c.Info.CostUSD != nil {
+			attrs = append(attrs, "cost_usd", *c.Info.CostUSD)
+		}
+	}
+	slog.Info("transcription", attrs...)
+	return out, nil
+}
+
+// failureKind names an error for the log. The error itself may hold paths, URLs or
+// a message of the worker.
+func failureKind(err error) string {
+	var we *engine.WorkerError
+	switch {
+	case errors.As(err, &we):
+		return "worker_" + strconv.Itoa(we.Code)
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "engine_error"
+	}
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"commit":     buildinfo.Commit,
+		"build_time": buildinfo.BuildTime,
+	})
 }
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {

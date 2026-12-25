@@ -1,6 +1,9 @@
 package job
 
-import "github.com/selivanov-tech/go-stt/internal/engine"
+import (
+	"github.com/selivanov-tech/go-stt/internal/correct"
+	"github.com/selivanov-tech/go-stt/internal/engine"
+)
 
 type Status string
 
@@ -17,6 +20,8 @@ type Job struct {
 	Engine           string           `json:"engine,omitempty"`
 	Model            string           `json:"model,omitempty"`
 	Text             string           `json:"text,omitempty"`
+	CorrectedText    string           `json:"corrected_text,omitempty"`
+	Correction       *correct.Info    `json:"correction,omitempty"`
 	Error            string           `json:"error,omitempty"`
 	LatencyMS        int64            `json:"latency_ms,omitempty"`
 	DetectedLanguage string           `json:"detected_language,omitempty"`
