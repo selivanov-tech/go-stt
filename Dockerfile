@@ -22,6 +22,7 @@ COPY --from=build /out/go-stt /go-stt
 USER 65532:65532
 EXPOSE 8080
 # STT_ADDR is not set here: the default is loopback, so whoever runs the container
-# decides to open the port with STT_ADDR=0.0.0.0:8080.
+# decides to open the port with STT_ADDR=0.0.0.0:8080, which also needs STT_TOKENS
+# or STT_TOKENS_FILE.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/go-stt", "healthcheck"]
 ENTRYPOINT ["/go-stt"]

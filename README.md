@@ -118,6 +118,21 @@ curl https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpo
 curl https://openrouter.ai/api/v1/endpoints/zdr
 ```
 
+### Access
+
+By default the service listens on loopback and asks nobody who they are. To let other services in, give each consumer its own token as a `name:token` pair, in `STT_TOKENS` (separated by commas) or in the file `STT_TOKENS_FILE` (one per line, `#` starts a comment line):
+
+```bash
+echo "bot:$(openssl rand -hex 32)" >> /path/outside/the/repo/tokens   # chmod 600
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:8080/v1/engines
+```
+
+With tokens set, every `/v1/*` path needs one. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer`, before the body is read and before a place in the queue is taken. `/healthz` and `/version` stay open.
+
+A name is 1 to 32 of `a-z`, `0-9` and `-`. A token is 32 characters or longer: letters, digits, `-._~+/`, and `=` only at the end. The service refuses to start when an entry breaks these rules, a name or a token repeats, both variables are set, the file cannot be read or is empty, or `STT_ADDR` is not a loopback address (`127.0.0.0/8`, `::1`, `localhost`) and there are no tokens. Tokens are read at start: to change one, restart the service.
+
+The log names the consumer of each request (`consumer=bot`), never the token. Jobs are not tied to a consumer: anyone with a valid token who knows a job id can read that job.
+
 ### Limits
 
 `STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. A steady stream of sync calls can therefore keep jobs waiting. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is shutting down.
@@ -132,11 +147,11 @@ The service logs one line per transcription with numbers and states: no text, no
 
 ```bash
 make image     # go-stt:<commit>, linux/amd64, distroless, non-root
-docker run --rm -p 127.0.0.1:8081:8080 -e STT_ADDR=0.0.0.0:8080 \
+docker run --rm -p 127.0.0.1:8081:8080 -e STT_ADDR=0.0.0.0:8080 -e STT_TOKENS=<name>:<token> \
   -e STT_WORKER_URL=http://<worker>:8090 go-stt:<commit>
 ```
 
-Inside the container the service still listens on loopback unless `STT_ADDR` says otherwise. There is no authentication: publish the port only to a trusted network. The health check of the image runs `/go-stt healthcheck`, which asks `/healthz`.
+Inside the container the service still listens on loopback unless `STT_ADDR` says otherwise, and on any other address it needs tokens. It speaks plain HTTP: keep it on a trusted network or behind a TLS proxy. The health check of the image runs `/go-stt healthcheck`, which asks `/healthz`.
 
 ## How it is built
 
@@ -147,6 +162,7 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `internal/queue` | `Queue` interface + `InProc`: a bounded worker pool. The task channel is never closed; shutdown cancels a context, so no `Submit` can pin a lock across a blocking send and the shutdown deadline always wins. `Submit` after shutdown returns `ErrClosed`. |
 | `internal/store` | `Store` interface + `Memory`: RW-mutex map bounded to 10,000 jobs with oldest-first eviction. `Build("sqlite"|"postgres")` returns "not implemented" on purpose. |
 | `internal/worker` | `Supervisor` starts the Python worker in its own process group, `Stop` sends `SIGTERM` to the group and `SIGKILL` after 5 s; `WaitHealthy` polls `/health` for up to 60 s. |
+| `internal/auth` | `Tokens`: the consumers and the hashes of their tokens; finds the consumer of a request in constant time. |
 | `internal/limit` | `Gate`: transcription slots and admitted places for both routes; sync calls go before jobs. |
 | `internal/correct` | `Corrector`: one LLM call per transcript, a check of the answer, and a failure category that is safe to log. |
 | `internal/buildinfo` | Commit and build time, set by the image build. |
@@ -167,6 +183,8 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `STT_WORKER_URL` | `http://127.0.0.1:8090` | py-stt worker base URL |
 | `STT_WORKER_AUTOSTART` | `false` | start the worker from this process (`make dev` and `make up` set it) |
 | `STT_WORKER_CMD` / `STT_WORKER_DIR` | — | command and working dir for the supervised worker; the command is split on spaces |
+| `STT_TOKENS` | — | consumers of `/v1/*` as `name:token,name:token`; without tokens there is no authentication |
+| `STT_TOKENS_FILE` | — | the same list in a file, one pair per line; use one of the two |
 | `STT_CORRECT_API_KEY` | — | OpenRouter key; without it correction answers `unavailable` |
 | `STT_CORRECT_MODEL` | `deepseek/deepseek-v4.1-flash-1214` | model that corrects transcripts; it must allow reasoning to be switched off |
 | `STT_CORRECT_BASE_URL` | `https://openrouter.ai/api/v1` | API base; `/chat/completions` is added to it |
@@ -185,7 +203,7 @@ make lint     # golangci-lint v2: default set + bodyclose, misspell, unconvert; 
 
 Tests cover the API handlers (health, engines listing and `502` with the worker down, sync transcribe, missing-audio validation, the async job lifecycle with model, duration and segments, unknown job → 404) with a fake worker, config (validation, engine timeout parsing, loopback default address), the store (backend selection and oldest-first eviction), and the queue (every submitted task runs). CI: [`ci.yml`](.github/workflows/ci.yml) runs lint and race tests on every push and pull request.
 
-The correction and limit tests run against a fake LLM and a fake worker: every `correction.status` on both routes, the shared limit and the refusal beyond it, worker error codes, and a log without text, audio or key.
+The correction and limit tests run against a fake LLM and a fake worker: every `correction.status` on both routes, the shared limit and the refusal beyond it, worker error codes, and a log without text, audio or key. The access tests cover every `/v1/*` route with right and bad tokens, a refusal that takes no place, the start checks, and a log that names the consumer but holds no token.
 
 ## Roadmap
 
