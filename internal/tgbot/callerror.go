@@ -26,7 +26,7 @@ type callError struct {
 	op         string // "telegram getFile", "stt submit"
 	kind       errKind
 	code       int           // HTTP status, for kindHTTP
-	retryAfter time.Duration // what a 429 asked for
+	retryAfter time.Duration // what a 429 or 503 asked for
 	tooBig     bool          // Telegram refused the file for its size
 }
 
@@ -74,21 +74,10 @@ func isRetryable(err error) bool {
 	return ce != nil && ce.retryable()
 }
 
-// retry runs fn up to attempts times while its error is worth retrying.
-func retry(ctx context.Context, attempts int, base time.Duration, fn func() error) error {
-	for i := 1; ; i++ {
-		err := fn()
-		if err == nil || i == attempts || !isRetryable(err) {
-			return err
-		}
-		wait := base << (i - 1)
-		if ra := asCallError(err).retryAfter; ra > 0 {
-			wait = ra
-		}
-		if !sleep(ctx, wait) {
-			return err
-		}
-	}
+// isPermanent reports whether the other side answered and will not change its mind.
+func isPermanent(err error) bool {
+	ce := asCallError(err)
+	return ce != nil && ce.kind == kindHTTP && !ce.retryable()
 }
 
 // sleep waits for d and reports whether ctx is still alive.

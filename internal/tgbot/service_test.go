@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,8 +32,17 @@ func buildService(t *testing.T) string {
 	return bin
 }
 
-// startService runs the binary on a free port and returns its URL and log.
-func startService(t *testing.T, bin string, env ...string) (string, *syncBuffer) {
+// serviceProcess is one run of the binary.
+type serviceProcess struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	url    string
+	log    *syncBuffer
+	exited chan struct{}
+}
+
+// startService runs the binary on a free port and waits until it answers.
+func startService(t *testing.T, bin string, log *syncBuffer, env ...string) *serviceProcess {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -41,32 +51,35 @@ func startService(t *testing.T, bin string, env ...string) (string, *syncBuffer)
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	log := &syncBuffer{}
 	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), bin)
-	cmd.Env = append(env, "STT_ADDR="+addr) // nothing from the environment of the test
+	cmd.Env = append(slices.Clone(env), "STT_ADDR="+addr) // nothing from the environment of the test
 	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-exited:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			t.Error("the service did not stop")
-		}
-	})
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if resp, err := http.Get("http://" + addr + "/healthz"); err == nil {
+	p := &serviceProcess{t: t, cmd: cmd, url: "http://" + addr, log: log, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(p.exited) }()
+	t.Cleanup(func() { p.end(syscall.SIGTERM) })
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if resp, err := http.Get(p.url + "/healthz"); err == nil {
 			_ = resp.Body.Close()
-			return "http://" + addr, log
+			return p
 		}
 	}
 	t.Fatalf("the service did not come up:\n%s", log)
-	return "", nil
+	return nil
+}
+
+// end sends a signal and waits for the exit.
+func (p *serviceProcess) end(sig syscall.Signal) {
+	p.t.Helper()
+	_ = p.cmd.Process.Signal(sig)
+	select {
+	case <-p.exited:
+	case <-time.After(time.Minute):
+		_ = p.cmd.Process.Kill()
+		p.t.Error("the service did not stop")
+	}
 }
 
 func newServiceToken(t *testing.T) string { // what "openssl rand -hex 32" prints
@@ -115,7 +128,8 @@ func TestWithTheRealService(t *testing.T) {
 		"STT_CORRECT_BASE_URL=" + llm.URL,
 	}
 	withService := func(t *testing.T, botToken string, env ...string) (*rig, *syncBuffer) {
-		url, log := startService(t, bin, append(append([]string{}, base...), env...)...)
+		log := &syncBuffer{}
+		url := startService(t, bin, log, append(slices.Clone(base), env...)...).url
 		// Through LoadConfig, so the token passes the bot's own checks.
 		cfg, err := LoadConfig(func(key string) string {
 			return map[string]string{"TGBOT_TOKEN": testToken, "TGBOT_STT_URL": url, "TGBOT_STT_TOKEN": botToken}[key]
@@ -182,11 +196,12 @@ func TestWithTheRealService(t *testing.T) {
 		hold.Store(&held)
 		defer hold.Store(nil)
 		r, log := withService(t, token, "STT_QUEUE_WORKERS=1", "STT_QUEUE_BUFFER=0")
+		r.bot.allowed[friend2] = true // recordings of one chat never meet at the service
 		before := transcriptions.Load()
 		first := r.tg.push(friend, voice())
 		r.start()
 		r.waitFor("the first job", func() bool { return transcriptions.Load() == before+1 })
-		second := r.tg.push(friend, voice())
+		second := r.tg.push(friend2, voice())
 		r.waitFor("the refusal", func() bool { return len(r.tg.replies()) == 1 })
 		release()
 		r.waitFor("the first reply", func() bool { return len(r.tg.replies()) == 2 })

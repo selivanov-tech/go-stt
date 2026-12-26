@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 const (
 	friend   = int64(700100200)
+	friend2  = int64(700100201)
 	stranger = int64(800300400)
 	audioRaw = "OggS fake audio bytes"
 )
@@ -43,9 +45,23 @@ type fakeTelegram struct {
 	calls   []apiCall
 	nextID  int
 	file    []byte
+	shown   []shownMessage // what the users see from the bot now
+	// Like Telegram: updates below the highest offset are gone, the rest comes again.
+	confirmed  int
+	lastOffset int
+	lastPoll   time.Time
 	// hook may answer a call instead of the fake; n counts calls of that method from 1.
 	hook func(w http.ResponseWriter, r *http.Request, method string, n int) bool
 }
+
+type shownMessage struct {
+	id   int
+	chat int64
+	text string
+}
+
+// sameOffsetGap stands for Telegram's 0.5 s: the same offset sooner gets one update.
+const sameOffsetGap = 5 * time.Millisecond
 
 func newFakeTelegram(t *testing.T) *fakeTelegram {
 	f := &fakeTelegram{nextID: 5000, file: []byte(audioRaw)}
@@ -84,10 +100,16 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch method {
 	case "getUpdates":
 		offset, _ := call.params["offset"].(float64)
+		limit, _ := call.params["limit"].(float64)
 		pending := []map[string]any{}
 		f.mu.Lock()
+		if int(offset) == f.lastOffset && time.Since(f.lastPoll) < sameOffsetGap {
+			limit = 1
+		}
+		f.lastOffset, f.lastPoll = int(offset), time.Now()
+		f.confirmed = max(f.confirmed, int(offset))
 		for _, u := range f.updates {
-			if u["update_id"].(int) >= int(offset) {
+			if u["update_id"].(int) >= f.confirmed && len(pending) < int(limit) {
 				pending = append(pending, u)
 			}
 		}
@@ -100,8 +122,27 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.nextID++
 		id := f.nextID
+		f.shown = append(f.shown, shownMessage{id, call.chat(), call.text()})
 		f.mu.Unlock()
 		ok(map[string]any{"message_id": id})
+	case "editMessageText", "deleteMessage":
+		id, _ := call.params["message_id"].(float64)
+		f.mu.Lock()
+		i := slices.IndexFunc(f.shown, func(m shownMessage) bool { return m.id == int(id) && m.chat == call.chat() })
+		switch {
+		case i < 0:
+		case method == "deleteMessage":
+			f.shown = slices.Delete(f.shown, i, i+1)
+		default:
+			f.shown[i].text = call.text()
+		}
+		f.mu.Unlock()
+		if i < 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message not found"}`))
+			return
+		}
+		ok(true)
 	case "getFile":
 		ok(map[string]any{"file_id": "f", "file_path": "voice/secret_path.oga", "file_size": len(f.file)})
 	case "download":
@@ -153,11 +194,37 @@ func (f *fakeTelegram) made(methods ...string) []apiCall {
 	return out
 }
 
-// replies are the messages sent to the user without the temporary one.
+// visible returns the texts the bot has in a chat now, in order.
+func (f *fakeTelegram) visible(chat int64) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, m := range f.shown {
+		if m.chat == chat {
+			out = append(out, m.text)
+		}
+	}
+	return out
+}
+
+// unconfirmed returns how many updates Telegram still keeps for the bot.
+func (f *fakeTelegram) unconfirmed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, u := range f.updates {
+		if u["update_id"].(int) >= f.confirmed {
+			n++
+		}
+	}
+	return n
+}
+
+// replies are the messages sent to the user without the temporary ones.
 func (f *fakeTelegram) replies() []apiCall {
 	var out []apiCall
 	for _, c := range f.made("sendMessage") {
-		if c.text() != textStatus {
+		if c.text() != textStatus && c.text() != textQueued {
 			out = append(out, c)
 		}
 	}
@@ -294,25 +361,38 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 		STTURL:       r.stt.URL,
 		Language:     "ru",
 		Workers:      2,
+		QueuePerChat: 10,
+		QueueTotal:   30,
+		DrainTimeout: 50 * time.Millisecond,
 		JobTimeout:   5 * time.Second,
 	}
 	if change != nil {
 		change(&cfg)
 	}
 	r.bot = newBot(cfg, slog.New(slog.NewTextHandler(r.log, nil)), r.tg.URL)
-	r.bot.timing = timing{
+	r.bot.timing = testTiming()
+	return r
+}
+
+// shortOutage is for tests in which the other side never comes back.
+const shortOutage = 150 * time.Millisecond
+
+func testTiming() timing {
+	return timing{
 		longPoll:     time.Second,
 		backoffMin:   time.Millisecond,
 		backoffMax:   5 * time.Millisecond,
 		retryBase:    time.Millisecond,
 		typingEvery:  5 * time.Millisecond,
+		pollPause:    2 * sameOffsetGap,
 		jobPoll:      2 * time.Millisecond,
-		sttOutage:    150 * time.Millisecond,
+		pauseMax:     10 * time.Millisecond,
+		floodPause:   20 * time.Millisecond,
+		tgOutage:     5 * time.Second,
+		sttOutage:    5 * time.Second,
 		confirmLimit: time.Second,
-		drain:        50 * time.Millisecond,
 		grace:        time.Second,
 	}
-	return r
 }
 
 func (r *rig) start() {
@@ -359,14 +439,15 @@ func (r *rig) oneReply() apiCall {
 // statusGone checks that every temporary message was deleted.
 func (r *rig) statusGone() {
 	r.t.Helper()
-	shown := 0
-	for _, c := range r.tg.made("sendMessage") {
-		if c.text() == textStatus {
-			shown++
-		}
+	if !slices.ContainsFunc(r.tg.made("sendMessage", "editMessageText"), func(c apiCall) bool { return c.text() == textStatus }) {
+		r.t.Fatal("no status message was shown")
 	}
-	if deleted := len(r.tg.made("deleteMessage")); shown == 0 || deleted != shown {
-		r.t.Fatalf("status messages: %d shown, %d deleted", shown, deleted)
+	r.tg.mu.Lock()
+	defer r.tg.mu.Unlock()
+	for _, m := range r.tg.shown {
+		if m.text == textStatus || m.text == textQueued {
+			r.t.Fatalf("a temporary message is still there: %q", m.text)
+		}
 	}
 }
 

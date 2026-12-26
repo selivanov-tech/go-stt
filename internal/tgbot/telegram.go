@@ -181,6 +181,10 @@ func (t *telegram) sendMessage(ctx context.Context, chat int64, text string, rep
 	return sent.ID, err
 }
 
+func (t *telegram) editMessage(ctx context.Context, chat, id int64, text string) error {
+	return t.call(ctx, callTimeout, "editMessageText", map[string]any{"chat_id": chat, "message_id": id, "text": text}, nil)
+}
+
 func (t *telegram) sendTyping(ctx context.Context, chat int64) error {
 	return t.call(ctx, callTimeout, "sendChatAction", map[string]any{"chat_id": chat, "action": "typing"}, nil)
 }

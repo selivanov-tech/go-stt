@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -66,7 +67,7 @@ func (c *sttClient) submit(ctx context.Context, body []byte) (string, error) {
 	switch {
 	case err != nil:
 		return "", err
-	case code == http.StatusTooManyRequests, code == http.StatusServiceUnavailable:
+	case code == http.StatusTooManyRequests:
 		return "", errBusy
 	case code != http.StatusAccepted && code != http.StatusOK:
 		return "", &callError{op: op, kind: kindHTTP, code: code}
@@ -113,6 +114,10 @@ func (c *sttClient) do(ctx context.Context, timeout time.Duration, op, method, p
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJobResponse))
 	if err != nil {
 		return 0, transportError(op, err)
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable { // go-stt is stopping
+		seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		return 0, &callError{op: op, kind: kindHTTP, code: resp.StatusCode, retryAfter: time.Duration(seconds) * time.Second}
 	}
 	if resp.StatusCode/100 == 2 && json.Unmarshal(data, out) != nil {
 		return 0, &callError{op: op, kind: kindDecode}

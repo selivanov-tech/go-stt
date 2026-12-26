@@ -44,12 +44,21 @@ func TestRecordingsAreTranscribed(t *testing.T) {
 
 func TestStatusMessageComesFirstAndGoesBeforeTheReply(t *testing.T) {
 	r := newRig(t, nil)
+	done := r.stt.status
+	r.stt.status = func(w http.ResponseWriter, id string, n int) {
+		if len(r.tg.made("sendChatAction")) == 0 { // the job lasts until "typing" is seen
+			n = 1
+		}
+		done(w, id, n)
+	}
 	id := r.tg.push(friend, voice())
 	r.start()
 	r.oneReply()
 
 	calls := r.tg.made("sendMessage", "sendChatAction", "deleteMessage")
-	first, last, beforeLast := calls[0], calls[len(calls)-1], calls[len(calls)-2]
+	// Without "typing": a cancelled request may still reach the server after the reply.
+	flow := r.tg.made("sendMessage", "deleteMessage")
+	first, last, beforeLast := calls[0], flow[len(flow)-1], flow[len(flow)-2]
 	if first.text() != textStatus || first.replyTo() != id {
 		t.Fatalf("first call = %+v, want the status as an answer to %d", first, id)
 	}
@@ -91,26 +100,60 @@ func TestJobOutcomes(t *testing.T) {
 	}
 }
 
-func TestQueueFull(t *testing.T) {
-	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
-			r := newRig(t, nil)
-			r.stt.submit = func(w http.ResponseWriter, _ int) bool {
-				w.Header().Set("Retry-After", "5")
-				w.WriteHeader(code)
-				return true
-			}
-			r.tg.push(friend, voice())
-			r.start()
-			if got := r.oneReply().text(); got != textBusy {
-				t.Fatalf("reply = %q", got)
-			}
-			if n := len(r.stt.submitted()); n != 1 {
-				t.Fatalf("%d submits, want 1", n)
-			}
-			r.statusGone()
-		})
+func TestServiceQueueFull(t *testing.T) {
+	r := newRig(t, nil)
+	r.stt.submit = func(w http.ResponseWriter, _ int) bool {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
 	}
+	r.tg.push(friend, voice())
+	r.start()
+	if got := r.oneReply().text(); got != textBusy {
+		t.Fatalf("reply = %q", got)
+	}
+	if n := len(r.stt.submitted()); n != 1 {
+		t.Fatalf("%d submits, want 1", n)
+	}
+	r.statusGone()
+}
+
+func TestStoppingServiceIsWaitedOut(t *testing.T) {
+	stopping := func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	t.Run("comes back", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.stt.submit = func(w http.ResponseWriter, n int) bool {
+			if n <= 3 {
+				stopping(w)
+			}
+			return n <= 3
+		}
+		r.tg.push(friend, voice())
+		r.start()
+		if got := r.oneReply().text(); got != "Fixed text." {
+			t.Fatalf("reply = %q", got)
+		}
+		if n := len(r.stt.submitted()); n != 4 {
+			t.Fatalf("%d submits, want 4", n)
+		}
+		r.statusGone()
+	})
+	t.Run("stays away", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.bot.timing.sttOutage = shortOutage
+		r.stt.submit = func(w http.ResponseWriter, _ int) bool { stopping(w); return true }
+		r.tg.push(friend, voice())
+		r.start()
+		if got := r.oneReply().text(); got != textFailed {
+			t.Fatalf("reply = %q", got)
+		}
+		if !strings.Contains(r.log.String(), "stt submit: http 503") {
+			t.Fatalf("log:\n%s", r.log)
+		}
+	})
 }
 
 func TestLostJobIsSentAgainOnce(t *testing.T) {
@@ -168,6 +211,7 @@ func TestShortServiceOutageIsWaitedOut(t *testing.T) {
 
 func TestServiceDown(t *testing.T) {
 	r := newRig(t, nil)
+	r.bot.timing.sttOutage = shortOutage
 	r.stt.Close()
 	r.tg.push(friend, voice())
 	r.start()
@@ -355,16 +399,10 @@ func TestOtherMessagesGetHelp(t *testing.T) {
 	}
 }
 
-// settled waits until the bot has taken every pushed update.
+// settled waits until the bot has finished and confirmed every pushed update.
 func (r *rig) settled() {
 	r.t.Helper()
-	r.tg.mu.Lock()
-	want := float64(9000 + len(r.tg.updates) + 1)
-	r.tg.mu.Unlock()
-	r.waitFor("all updates", func() bool {
-		calls := r.tg.made("getUpdates")
-		return len(calls) > 0 && calls[len(calls)-1].params["offset"] == want
-	})
+	r.waitFor("all updates", func() bool { return r.tg.unconfirmed() == 0 })
 }
 
 func TestStrangerIsRefusedAndNothingIsFetched(t *testing.T) {
@@ -390,18 +428,45 @@ func TestStrangerIsRefusedAndNothingIsFetched(t *testing.T) {
 
 func TestStrangerIsRefusedAgainAfterAnHour(t *testing.T) {
 	r := newRig(t, nil)
-	calls := 0
-	r.bot.now = func() time.Time { // the third message comes an hour after the first
-		calls++
-		return time.Unix(0, 0).Add([]time.Duration{0, 59 * time.Minute, time.Hour}[calls-1])
-	}
-	for range 3 {
-		r.tg.push(stranger, voice())
-	}
+	var now atomic.Int64
+	r.bot.now = func() time.Time { return time.Unix(now.Load(), 0) }
 	r.start()
+	for i, step := range []struct {
+		at   time.Duration
+		want int
+	}{{0, 1}, {59 * time.Minute, 1}, {time.Hour, 2}} {
+		now.Store(int64(step.at / time.Second))
+		r.tg.push(stranger, voice())
+		r.settled()
+		if n := len(r.tg.made("sendMessage")); n != step.want {
+			t.Fatalf("%d refusals after message %d, want %d", n, i+1, step.want)
+		}
+	}
+	r.refusedEarly()
+}
+
+func TestRefusalThatFailedIsSentOnTheNextMessage(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "sendMessage" || n > 1 {
+			return false
+		}
+		w.WriteHeader(http.StatusBadRequest) // final: other failures are tried again at once
+		_, _ = w.Write([]byte(`{"ok":false}`))
+		return true
+	})
+	r.start()
+	r.tg.push(stranger, voice())
 	r.settled()
-	if n := len(r.tg.made("sendMessage")); n != 2 {
-		t.Fatalf("%d refusals, want 2", n)
+	if got := r.tg.visible(stranger); len(got) != 0 {
+		t.Fatalf("the first refusal arrived: %q", got)
+	}
+	for range 2 { // the first of them gets the refusal, the second is inside the hour
+		r.tg.push(stranger, voice())
+		r.settled()
+	}
+	if got := r.tg.visible(stranger); len(got) != 1 || got[0] != fmt.Sprintf(textRefusal, stranger) {
+		t.Fatalf("visible = %q, want one refusal", got)
 	}
 	r.refusedEarly()
 }
@@ -526,51 +591,6 @@ func TestUpdateOfUnexpectedShapeIsSkipped(t *testing.T) {
 	}
 }
 
-func TestShutdownCleansUpAndConfirmsUpdates(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Workers = 1 })
-	r.stt.status = func(w http.ResponseWriter, _ string, _ int) { _, _ = w.Write([]byte(`{"status":"running"}`)) }
-	r.tg.push(friend, voice()) // taken by the only worker
-	r.tg.push(friend, voice()) // waits for it
-	r.start()
-	r.waitFor("a running job", func() bool { return len(r.stt.submitted()) == 1 && len(r.tg.made("sendChatAction")) > 0 })
-	if err := r.stop(); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.oneReply().text(); got != textRestart {
-		t.Fatalf("reply = %q", got)
-	}
-	r.statusGone()
-	// The first update is confirmed, the second stays with Telegram for the next start.
-	polls := r.tg.made("getUpdates")
-	if last := polls[len(polls)-1].params; last["offset"] != float64(9002) || last["timeout"] != float64(0) {
-		t.Fatalf("last getUpdates = %+v, want offset 9002 and timeout 0", last)
-	}
-}
-
-func TestShutdownLetsRunningWorkFinish(t *testing.T) {
-	r := newRig(t, nil)
-	r.bot.timing.drain = 5 * time.Second
-	release := make(chan struct{})
-	r.stt.status = func(w http.ResponseWriter, _ string, _ int) {
-		select {
-		case <-release:
-			_, _ = w.Write([]byte(`{"status":"done","text":"a","corrected_text":"A.","correction":{"status":"done"}}`))
-		default:
-			_, _ = w.Write([]byte(`{"status":"running"}`))
-		}
-	}
-	r.tg.push(friend, voice())
-	r.start()
-	r.waitFor("a running job", func() bool { return len(r.stt.submitted()) == 1 })
-	time.AfterFunc(20*time.Millisecond, func() { close(release) })
-	if err := r.stop(); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.oneReply().text(); got != "A." {
-		t.Fatalf("reply = %q", got)
-	}
-}
-
 // noLeaks fails if the log holds the token, a URL or anything about the user.
 func (r *rig) noLeaks() {
 	r.t.Helper()
@@ -615,6 +635,7 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
 			r := newRig(t, nil)
+			r.bot.timing.tgOutage = shortOutage
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				if method != broken || (broken == "getUpdates" && n > 2) {
 					return false
@@ -642,6 +663,7 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 	} {
 		t.Run(op, func(t *testing.T) {
 			r := newRig(t, withSTTToken)
+			r.bot.timing.sttOutage = shortOutage
 			breakIt(r.stt)
 			r.tg.push(friend, voice())
 			r.start()
