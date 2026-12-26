@@ -32,6 +32,7 @@ type service struct {
 	api     *api.Server
 	backend *store.Backend
 	bodies  *atomic.Int64 // requests whose body is being read or was read: they have a place
+	active  *atomic.Int64 // requests whose handler has not returned
 	stop    func()        // like a killed process: nothing is finished, the directory is free again
 }
 
@@ -47,8 +48,10 @@ func startOn(t *testing.T, cfg config.Config, b *store.Backend, workerURL, llmUR
 			t.Fatal(err)
 		}
 	}
-	bodies, routes := new(atomic.Int64), s.Routes()
+	bodies, active, routes := new(atomic.Int64), new(atomic.Int64), s.Routes()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active.Add(1)
+		defer active.Add(-1)
 		r.Body = &watchedBody{ReadCloser: r.Body, first: func() { bodies.Add(1) }}
 		routes.ServeHTTP(w, r)
 	}))
@@ -64,7 +67,7 @@ func startOn(t *testing.T, cfg config.Config, b *store.Backend, workerURL, llmUR
 		_ = b.Close()
 	}
 	t.Cleanup(stop)
-	return &service{Server: ts, api: s, backend: b, bodies: bodies, stop: stop}
+	return &service{Server: ts, api: s, backend: b, bodies: bodies, active: active, stop: stop}
 }
 
 // watchedBody reports the first read, which follows the admission of the request.
