@@ -20,6 +20,16 @@ type PythonEngine struct {
 	client   *http.Client
 }
 
+// WorkerError is an answer of the worker other than 200.
+type WorkerError struct {
+	Code int
+	Body string
+}
+
+func (e *WorkerError) Error() string {
+	return fmt.Sprintf("worker returned %d: %s", e.Code, e.Body)
+}
+
 func NewPythonEngine(pyEngine, baseURL, model string, timeout time.Duration) *PythonEngine {
 	return &PythonEngine{
 		pyEngine: pyEngine,
@@ -69,7 +79,7 @@ func (e *PythonEngine) Transcribe(ctx context.Context, audio AudioRef, opts Opti
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return Result{}, fmt.Errorf("worker returned %d: %s", resp.StatusCode, string(data))
+		return Result{}, &WorkerError{Code: resp.StatusCode, Body: string(data)}
 	}
 
 	var out Result

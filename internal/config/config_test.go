@@ -1,6 +1,10 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,7 +26,7 @@ func TestValidate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Config{Profile: tc.profile, Store: tc.store}
+			c := Config{Addr: "127.0.0.1:8080", Profile: tc.profile, Store: tc.store}
 			if err := c.Validate(); (err != nil) != tc.wantErr {
 				t.Fatalf("Validate() err = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -54,5 +58,147 @@ func TestLoadListensOnLoopbackByDefault(t *testing.T) {
 	t.Setenv("STT_ADDR", "")
 	if got := Load().Addr; got != "127.0.0.1:8080" {
 		t.Fatalf("Addr = %q, want 127.0.0.1:8080", got)
+	}
+}
+
+func TestLoadLimits(t *testing.T) {
+	cases := []struct {
+		workers, buffer         string
+		wantWorkers, wantBuffer int
+		wantErr                 bool
+	}{
+		{"", "", 2, 256, false},
+		{"4", "0", 4, 0, false},
+		{"0", "8", 0, 0, true},
+		{"2", "8x", 0, 0, true},
+		{"2", "-1", 0, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.workers+"/"+tc.buffer, func(t *testing.T) {
+			t.Setenv("STT_QUEUE_WORKERS", tc.workers)
+			t.Setenv("STT_QUEUE_BUFFER", tc.buffer)
+			c := Load()
+			if err := c.Validate(); (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && (c.QueueWorkers != tc.wantWorkers || c.QueueBuffer != tc.wantBuffer) {
+				t.Fatalf("limits = %d/%d, want %d/%d", c.QueueWorkers, c.QueueBuffer, tc.wantWorkers, tc.wantBuffer)
+			}
+		})
+	}
+}
+
+func TestLoadCorrection(t *testing.T) {
+	for _, key := range []string{"API_KEY", "MODEL", "BASE_URL", "TIMEOUT", "PROVIDERS"} {
+		t.Setenv("STT_CORRECT_"+key, "")
+	}
+	c := Load()
+	if c.CorrectAPIKey != "" || c.CorrectModel != "deepseek/deepseek-v4.1-flash-1214" ||
+		c.CorrectBaseURL != "https://openrouter.ai/api/v1" || c.CorrectTimeout != time.Minute || c.CorrectProviders != nil {
+		t.Fatalf("correction defaults = %+v", c)
+	}
+
+	t.Setenv("STT_CORRECT_API_KEY", " key\n")
+	t.Setenv("STT_CORRECT_TIMEOUT", "5s")
+	t.Setenv("STT_CORRECT_PROVIDERS", "one, two,,")
+	c = Load()
+	if c.CorrectAPIKey != "key" || c.CorrectTimeout != 5*time.Second || !slices.Equal(c.CorrectProviders, []string{"one", "two"}) {
+		t.Fatalf("key trimmed: %v, timeout %v, providers %q", c.CorrectAPIKey == "key", c.CorrectTimeout, c.CorrectProviders)
+	}
+
+	t.Setenv("STT_CORRECT_BASE_URL", "openrouter.ai/api/v1")
+	if err := Load().Validate(); err == nil {
+		t.Fatal("a base URL without a scheme must be refused")
+	}
+}
+
+func TestAddressWithoutTokens(t *testing.T) {
+	loopback := map[string]bool{
+		"127.0.0.1:8080": true, "127.1.2.3:8080": true, "[::1]:8080": true, "localhost:8080": true, "LocalHost:8080": true,
+
+		"0.0.0.0:8080": false, ":8080": false, "[::]:8080": false, "192.168.1.5:8080": false, "10.0.0.1:8080": false,
+		"example.com:8080": false, "localhost.example.com:8080": false, "127.0.0.1.example.com:8080": false,
+		"": false, "127.0.0.1": false,
+	}
+	for addr, want := range loopback {
+		t.Setenv("STT_TOKENS", "")
+		t.Setenv("STT_TOKENS_FILE", "")
+		c := Load()
+		c.Addr = addr // Load would turn an empty address into the default
+		if err := c.Validate(); (err == nil) != want {
+			t.Errorf("%q without tokens: err = %v, want a start: %v", addr, err, want)
+		}
+		t.Setenv("STT_TOKENS", "bot:"+strings.Repeat("a", 32))
+		c = Load()
+		c.Addr = addr
+		if err := c.Validate(); err != nil {
+			t.Errorf("%q with a token: %v", addr, err)
+		}
+	}
+}
+
+func TestLoadTokens(t *testing.T) {
+	token := strings.Repeat("a", 32)
+	dir := t.TempDir()
+	file := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := file("good", "# consumers\nbot:"+token+"\n")
+	cases := []struct {
+		name, list, path string
+		want             int
+		wantErr          bool
+	}{
+		{"none", "", "", 0, false},
+		{"environment", "bot:" + token, "", 1, false},
+		{"file", "", good, 1, false},
+		{"both", "bot:" + token, good, 0, true},
+		{"no such file", "", filepath.Join(dir, "absent"), 0, true},
+		{"pair instead of a path", "", "bot:" + token, 0, true},
+		{"directory", "", dir, 0, true},
+		{"empty file", "", file("empty", "\n"), 0, true},
+		{"short token in a file", "", file("short", "bot:"+token[1:]), 0, true},
+		{"short token", "bot:" + token[1:], "", 0, true},
+		{"name repeats", "bot:" + token + ",bot:" + token + "b", "", 0, true},
+		{"only a comma", ",", "", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STT_ADDR", "")
+			t.Setenv("STT_TOKENS", tc.list)
+			t.Setenv("STT_TOKENS_FILE", tc.path)
+			c := Load()
+			err := c.Validate()
+			if (err != nil) != tc.wantErr || c.Tokens.Len() != tc.want {
+				t.Fatalf("Validate() = %v with %d consumers; want error %v, %d consumers", err, c.Tokens.Len(), tc.wantErr, tc.want)
+			}
+			if err != nil && (strings.Contains(err.Error(), token[1:]) || strings.Contains(err.Error(), dir)) {
+				t.Fatalf("the error repeats the value of the setting: %v", err)
+			}
+		})
+	}
+}
+
+// A secret can land in the wrong variable, so no start error repeats a value.
+func TestStartErrorsDoNotRepeatValues(t *testing.T) {
+	secret := strings.Repeat("a1", 32)
+	for _, key := range []string{
+		"STT_PROFILE", "STT_ADDR", "STT_QUEUE_WORKERS", "STT_QUEUE_BUFFER",
+		"STT_TOKENS", "STT_TOKENS_FILE", "STT_CORRECT_BASE_URL",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, secret)
+			err := Load().Validate()
+			if err == nil {
+				t.Fatal("the value must be refused")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("the error repeats the value: %v", err)
+			}
+		})
 	}
 }
