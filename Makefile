@@ -24,6 +24,8 @@ help:
 	@echo "make logs    - follow the service and worker log"
 	@echo "make server  - run the go service only (expects a worker at STT_WORKER_URL)"
 	@echo "make build   - build bin/go-stt"
+	@echo "make tg-bot  - run the Telegram bot in the foreground (needs TGBOT_TOKEN or TGBOT_TOKEN_FILE)"
+	@echo "make build-tg-bot - build bin/tg-bot"
 	@echo "make test    - go test ./..."
 	@echo "make image   - build the linux/amd64 service image from the working tree"
 	@echo "make lint    - golangci-lint run (install: brew install golangci-lint)"
@@ -32,6 +34,13 @@ help:
 
 build:
 	go build -o bin/go-stt ./cmd/server
+
+.PHONY: build-tg-bot tg-bot
+build-tg-bot:
+	go build -o bin/tg-bot ./cmd/tg-bot
+
+tg-bot:
+	go run ./cmd/tg-bot
 
 server:
 	go run ./cmd/server

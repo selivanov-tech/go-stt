@@ -167,6 +167,8 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `internal/correct` | `Corrector`: one LLM call per transcript, a check of the answer, and a failure category that is safe to log. |
 | `internal/buildinfo` | Commit and build time, set by the image build. |
 | `internal/config` | Env-driven config with `Validate()`: the `production` profile refuses to boot on the in-memory store, because it loses jobs on restart and grows without bound. |
+| `internal/tgbot` | Telegram bot: long polling, allowlist, job submit and poll over HTTP, reply splitting. Shares no code with the service. |
+| `cmd/tg-bot` | Entry point of the bot: config, signals, exit code. |
 | `cmd/server` | Wiring: config → store → optional supervisor → queue → HTTP server; `SIGINT`/`SIGTERM` drain the server (10 s), shut the queue down, stop the worker. `log/slog` text logs. |
 
 ## Configuration
@@ -193,6 +195,42 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `DEEPGRAM_API_KEY` … | — | reserved for the cloud engines (not wired yet) |
 
 See [`.env.example`](.env.example).
+
+## Telegram bot
+
+`cmd/tg-bot` is a second binary: it takes a voice note and answers with its text. It uses long polling, so it needs no public address, and it reaches the service only through `POST /v1/jobs` and `GET /v1/jobs/{id}`.
+
+```bash
+TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TGBOT_TOKEN` / `TGBOT_TOKEN_FILE` | — | the bot token, or a file that holds it; set exactly one |
+| `TGBOT_ALLOWED_CHATS` | empty | comma-separated ids of private chats that get service; empty refuses everyone |
+| `TGBOT_STT_URL` | `http://127.0.0.1:8080` | go-stt base URL |
+| `TGBOT_STT_TOKEN` / `TGBOT_STT_TOKEN_FILE` | — | bearer token for go-stt, or a file that holds it; set at most one; without it no `Authorization` header is sent |
+| `TGBOT_LANGUAGE` | `ru` | language sent with every job |
+| `TGBOT_WORKERS` | `2` | messages handled at once (1–8); more wait at Telegram |
+| `TGBOT_JOB_TIMEOUT` | `30m` | cap for one recording (Go duration) |
+| `TGBOT_MAX_AUDIO_SECONDS` | `0` | refuse longer recordings before download; `0` means no limit; a document has no known length, so it is not checked |
+
+- **Access.** Private chats only. A chat outside the list gets one refusal per hour with its own chat id, and nothing it sent is downloaded. To add a person, let them write to the bot and put the id they see on the list. Groups are ignored.
+- **Input.** Voice notes, audio files, video notes, and documents of type `audio/*` or `application/ogg`, up to 20 MB (the Bot API download limit).
+- **Reply.** Jobs are sent with `correct: true`. The bot answers with `corrected_text`; when correction is not `done`, it sends `text` with a note. Replies are plain text, split at 4096 characters. A `429` or `503` from the service becomes "try again in a minute"; a job lost in a service restart is sent again once.
+- **Service token.** Give the bot the token alone, without the consumer name. When go-stt answers `401`, the user gets the general error, nothing is retried, and the log shows `outcome=stt_unauthorized`.
+- **Privacy.** Audio stays in memory. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
+- **Shutdown.** `SIGTERM` gives running work 4 s, then removes the temporary messages and asks those users to send the recording again. It takes up to 9 s in all.
+
+The service image holds the bot too, as `/tg-bot`. It runs in its own container, with the health check off, because that check asks go-stt:
+
+```bash
+docker run --rm --entrypoint /tg-bot --no-healthcheck --env-file <file with TGBOT_* settings> go-stt:<commit>
+```
+
+Token files must be readable by uid 65532, the user of the image.
+
+Only one process may poll with a token: a second one, or a webhook, gets `409` from Telegram.
 
 ## Test and lint
 
