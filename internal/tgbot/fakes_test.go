@@ -280,11 +280,14 @@ type rig struct {
 	bot  *Bot
 	log  *syncBuffer
 	stop func() error // cancels Run and returns its error
+	// patience is how long waitFor waits. The largest file through the real service
+	// takes longer than the default on a slow machine with the race detector.
+	patience time.Duration
 }
 
 func newRig(t *testing.T, change func(*Config)) *rig {
 	t.Helper()
-	r := &rig{t: t, tg: newFakeTelegram(t), stt: newFakeSTT(t), log: &syncBuffer{}}
+	r := &rig{t: t, tg: newFakeTelegram(t), stt: newFakeSTT(t), log: &syncBuffer{}, patience: 5 * time.Second}
 	cfg := Config{
 		Token:        NewSecret(testToken),
 		AllowedChats: []int64{friend},
@@ -334,7 +337,7 @@ func (r *rig) start() {
 
 func (r *rig) waitFor(what string, cond func() bool) {
 	r.t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(r.patience); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		if cond() {
 			return
 		}

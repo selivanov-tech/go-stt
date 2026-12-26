@@ -126,6 +126,7 @@ func TestWithTheRealService(t *testing.T) {
 		r := newRig(t, func(c *Config) {
 			c.STTURL, c.STTToken, c.JobTimeout = cfg.STTURL, cfg.STTToken, 30*time.Second
 		})
+		r.patience = time.Minute
 		t.Cleanup(func() {
 			for name, text := range map[string]string{"service": log.String(), "bot": r.log.String()} {
 				for _, private := range []string{botToken, token, "ecret words", "fake-key"} {
