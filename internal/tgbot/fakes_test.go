@@ -374,6 +374,9 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 	return r
 }
 
+// shortOutage is for tests in which the other side never comes back.
+const shortOutage = 150 * time.Millisecond
+
 func testTiming() timing {
 	return timing{
 		longPoll:     time.Second,
@@ -383,8 +386,10 @@ func testTiming() timing {
 		typingEvery:  5 * time.Millisecond,
 		pollPause:    2 * sameOffsetGap,
 		jobPoll:      2 * time.Millisecond,
-		sttPauseMax:  10 * time.Millisecond,
-		sttOutage:    150 * time.Millisecond,
+		pauseMax:     10 * time.Millisecond,
+		floodPause:   20 * time.Millisecond,
+		tgOutage:     5 * time.Second,
+		sttOutage:    5 * time.Second,
 		confirmLimit: time.Second,
 		grace:        time.Second,
 	}

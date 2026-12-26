@@ -143,6 +143,7 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 	})
 	t.Run("stays away", func(t *testing.T) {
 		r := newRig(t, nil)
+		r.bot.timing.sttOutage = shortOutage
 		r.stt.submit = func(w http.ResponseWriter, _ int) bool { stopping(w); return true }
 		r.tg.push(friend, voice())
 		r.start()
@@ -153,17 +154,6 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 			t.Fatalf("log:\n%s", r.log)
 		}
 	})
-}
-
-func TestRetryAfterHasACeiling(t *testing.T) {
-	calls := 0
-	err := retry(t.Context(), 3, time.Millisecond, func() error {
-		calls++
-		return &callError{op: "telegram sendMessage", kind: kindHTTP, code: http.StatusTooManyRequests, retryAfter: maxRetryAfter + time.Second}
-	})
-	if err == nil || calls != 1 {
-		t.Fatalf("err = %v after %d calls, want to give up at once", err, calls)
-	}
 }
 
 func TestLostJobIsSentAgainOnce(t *testing.T) {
@@ -221,6 +211,7 @@ func TestShortServiceOutageIsWaitedOut(t *testing.T) {
 
 func TestServiceDown(t *testing.T) {
 	r := newRig(t, nil)
+	r.bot.timing.sttOutage = shortOutage
 	r.stt.Close()
 	r.tg.push(friend, voice())
 	r.start()
@@ -457,10 +448,10 @@ func TestStrangerIsRefusedAgainAfterAnHour(t *testing.T) {
 func TestRefusalThatFailedIsSentOnTheNextMessage(t *testing.T) {
 	r := newRig(t, nil)
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method != "sendMessage" || n > sendAttempts {
+		if method != "sendMessage" || n > 1 {
 			return false
 		}
-		w.WriteHeader(http.StatusBadGateway)
+		w.WriteHeader(http.StatusBadRequest) // final: other failures are tried again at once
 		_, _ = w.Write([]byte(`{"ok":false}`))
 		return true
 	})
@@ -644,6 +635,7 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
 			r := newRig(t, nil)
+			r.bot.timing.tgOutage = shortOutage
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				if method != broken || (broken == "getUpdates" && n > 2) {
 					return false
@@ -671,6 +663,7 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 	} {
 		t.Run(op, func(t *testing.T) {
 			r := newRig(t, withSTTToken)
+			r.bot.timing.sttOutage = shortOutage
 			breakIt(r.stt)
 			r.tg.push(friend, voice())
 			r.start()

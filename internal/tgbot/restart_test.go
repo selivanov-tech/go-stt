@@ -246,6 +246,7 @@ func TestCleanStopFinishesAcceptedRecordings(t *testing.T) {
 
 func TestCleanStopLeavesTheRestForTheNextStart(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Workers = 1 })
+	r.bot.timing.grace = 5 * time.Second // the temporary messages must go within it
 	g := gate(r.stt)
 	done := r.tg.push(friend, voice())
 	running, waiting := r.tg.push(friend, voice()), r.tg.push(friend, voice())

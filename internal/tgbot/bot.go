@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,14 +17,16 @@ type timing struct {
 	longPoll     time.Duration // how long Telegram holds an empty getUpdates
 	backoffMin   time.Duration // after a failed getUpdates, doubled up to backoffMax
 	backoffMax   time.Duration
-	retryBase    time.Duration // between attempts of one Telegram call, doubled
+	retryBase    time.Duration // between attempts of one Telegram call, doubled up to pauseMax
+	pauseMax     time.Duration // the same for submitting a job, which starts at jobPoll
+	floodPause   time.Duration // the most to wait before asking again, whatever a 429 says
+	tgOutage     time.Duration // how long one download or one reply may take, failures included
 	typingEvery  time.Duration // Telegram shows "typing" for 5 s
 	pollPause    time.Duration // between getUpdates calls while some work is unfinished
 	jobPoll      time.Duration // between job status requests
-	sttPauseMax  time.Duration // between attempts to submit a job; the first pause is jobPoll
 	sttOutage    time.Duration // how long go-stt may be stopping, down or starting
 	confirmLimit time.Duration // for one confirmation at shutdown
-	grace        time.Duration // for clean-up messages after the drain time
+	grace        time.Duration // for clean-up messages after the drain time or a failed download
 }
 
 // pollPause must stay above 0.5 s: for the same offset repeated sooner Telegram
@@ -35,16 +38,16 @@ var defaultTiming = timing{
 	backoffMin:   time.Second,
 	backoffMax:   30 * time.Second,
 	retryBase:    time.Second,
+	pauseMax:     10 * time.Second,
+	floodPause:   time.Minute,
+	tgOutage:     5 * time.Minute,
 	typingEvery:  4 * time.Second,
 	pollPause:    time.Second,
 	jobPoll:      time.Second,
-	sttPauseMax:  10 * time.Second,
 	sttOutage:    5 * time.Minute,
 	confirmLimit: 5 * time.Second,
 	grace:        2 * time.Second,
 }
-
-const sendAttempts = 3
 
 var errJobFailed = errors.New("stt: job failed")
 
@@ -61,6 +64,8 @@ type Bot struct {
 	window *window
 	queue  *queue
 	tasks  sync.WaitGroup // every goroutine that may still talk to Telegram
+	// Set before the drain: from then on a temporary failure is left for the next start.
+	stopping atomic.Bool
 
 	// Only the goroutine of Run uses these.
 	confirmed int64 // the last offset Telegram has accepted
@@ -106,6 +111,7 @@ func (b *Bot) Run(ctx context.Context) error {
 	})
 
 	err := b.poll(ctx, work)
+	b.stopping.Store(true)
 	_, unfinished := b.window.count()
 	b.log.Info("bot stopping", "unfinished", unfinished)
 	if err == nil { // without a token no answer can be sent and nothing confirmed
@@ -292,11 +298,11 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 
 // refuse tells a stranger the number of the chat.
 func (b *Bot) refuse(ctx context.Context, t *task, now time.Time) {
-	_, err := b.send(ctx, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
+	_, err := b.send(ctx, b.timing.tgOutage, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
 	sent := err == nil
 	b.refusals.end(t.m.Chat.ID, now, sent) // before finish: the next message may come right after
 	b.log.Info("chat refused", "reply_sent", sent)
-	if sent || ctx.Err() == nil {
+	if !b.leave(err) {
 		b.window.finish(t.update)
 	}
 }
@@ -318,15 +324,20 @@ func (b *Bot) sendNotice(ctx context.Context, t *task) {
 func (b *Bot) dropNotice(ctx context.Context, t *task) {
 	ctx, cancel := b.graceful(ctx)
 	defer cancel()
-	b.deleteTemporary(ctx, t, <-t.notice)
+	b.deleteTemporary(ctx, t, <-t.notice, func() {})
 }
 
-func (b *Bot) deleteTemporary(ctx context.Context, t *task, id int64) {
+// deleteTemporary calls tried after the first attempt, then goes on if it has to.
+func (b *Bot) deleteTemporary(ctx context.Context, t *task, id int64, tried func()) {
 	if id == 0 {
 		return
 	}
-	err := retry(ctx, sendAttempts, b.timing.retryBase, func() error {
-		return b.tg.deleteMessage(ctx, t.m.Chat.ID, id)
+	ctx, cancel := context.WithTimeout(ctx, b.timing.tgOutage)
+	defer cancel()
+	err := b.retry(ctx, func() error {
+		err := b.tg.deleteMessage(ctx, t.m.Chat.ID, id)
+		tried()
+		return err
 	})
 	if err != nil {
 		b.log.Warn("temporary message not deleted", "n", t.n, "err", err)
@@ -342,6 +353,7 @@ type result struct {
 	bytes      int
 	resent     bool
 	left       bool // cut off by the shutdown: no reply, the next start does it again
+	gaveUp     bool // Telegram did not give the recording in time
 	err        error
 }
 
@@ -353,14 +365,24 @@ func (b *Bot) handle(ctx context.Context, t *task) {
 	b.answer(ctx, t, b.transcribe(ctx, t))
 }
 
+// leave reports whether a failed Telegram call should leave its update to the next
+// start: the bot is stopping and the failure is not a final answer of Telegram.
+func (b *Bot) leave(err error) bool {
+	return err != nil && b.stopping.Load() && !isPermanent(err)
+}
+
 // answer sends the reply and finishes the update. When the shutdown cut the work off,
-// it does neither: the next start gets the message again.
+// it does not finish it: the next start gets the message again.
 func (b *Bot) answer(ctx context.Context, t *task, r result) {
 	var parts int
 	var sendErr error
 	if !r.left {
-		parts, sendErr = b.send(ctx, t.m.Chat.ID, t.m.ID, r.reply)
-		r.left = sendErr != nil && ctx.Err() != nil
+		limit := b.timing.tgOutage
+		if r.gaveUp { // Telegram has had its time: only a short try to say so
+			limit = b.timing.grace
+		}
+		parts, sendErr = b.send(ctx, limit, t.m.Chat.ID, t.m.ID, r.reply)
+		r.left = b.leave(sendErr)
 	}
 	attrs := []any{"n", t.n, "outcome", r.outcome, "reply_sent", !r.left && sendErr == nil, "parts", parts,
 		"ms", time.Since(t.received).Milliseconds()}
@@ -378,6 +400,9 @@ func (b *Bot) answer(ctx context.Context, t *task, r result) {
 	if r.left {
 		b.log.Info("message left for the next start", attrs...)
 		return
+	}
+	if sendErr != nil && !isPermanent(sendErr) {
+		b.log.Error("reply lost: Telegram did not take it in time", "n", t.n, "err", sendErr)
 	}
 	b.log.Info("message handled", attrs...)
 	b.window.finish(t.update)
@@ -401,7 +426,14 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 
 	audio, err := b.fetch(ctx, t.rec)
 	if err != nil {
-		return failure(ctx, err, result{})
+		r = failure(ctx, err, result{})
+		if r.outcome == "failed" && isRetryable(err) {
+			r.gaveUp, r.left = true, b.leave(err)
+			if !r.left {
+				b.log.Error("recording lost: Telegram did not give it in time", "n", t.n, "err", err)
+			}
+		}
+		return r
 	}
 	r.bytes = len(audio)
 	job, resent, err := b.recognise(ctx, jobRequest(audio, b.cfg.Language))
@@ -460,8 +492,10 @@ func knownCorrection(status string) string {
 
 // fetch downloads the recording into memory.
 func (b *Bot) fetch(ctx context.Context, rec *media) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.timing.tgOutage)
+	defer cancel()
 	var file remoteFile
-	err := retry(ctx, sendAttempts, b.timing.retryBase, func() (err error) {
+	err := b.retry(ctx, func() (err error) {
 		file, err = b.tg.getFile(ctx, rec.FileID)
 		return err
 	})
@@ -472,7 +506,7 @@ func (b *Bot) fetch(ctx context.Context, rec *media) ([]byte, error) {
 		return nil, &callError{op: "telegram getFile", kind: kindHTTP, code: http.StatusRequestEntityTooLarge, tooBig: true}
 	}
 	var audio []byte
-	err = retry(ctx, sendAttempts, b.timing.retryBase, func() (err error) {
+	err = b.retry(ctx, func() (err error) {
 		audio, err = b.tg.download(ctx, file.Path, maxFileBytes)
 		return err
 	})
@@ -540,23 +574,24 @@ func (b *Bot) submit(ctx context.Context, body []byte) (string, error) {
 		}
 		wait := pause
 		if ce.retryAfter > 0 {
-			wait = min(max(ce.retryAfter, b.timing.jobPoll), b.timing.sttPauseMax)
+			wait = min(max(ce.retryAfter, b.timing.jobPoll), b.timing.pauseMax)
 		}
 		if !sleep(ctx, wait) {
 			return "", ctx.Err()
 		}
-		pause = min(pause*2, b.timing.sttPauseMax)
+		pause = min(pause*2, b.timing.pauseMax)
 	}
 }
 
 // showStatus puts up the temporary message, in place of the queue message if there is
-// one, and keeps "typing" on. The returned function takes both down and waits until
-// that is done. All of it is best effort.
+// one, and keeps "typing" on. The returned function takes both down. It waits for one
+// attempt only: if Telegram fails, the attempts go on without holding back the reply.
 func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 	typing, stopTyping := context.WithCancel(ctx)
 	gone := make(chan struct{})
 	b.spawn(t, func() {
-		defer close(gone)
+		tried := sync.OnceFunc(func() { close(gone) })
+		defer tried()
 		// Not cancelled halfway: a message sent but not reported could not be deleted.
 		sendCtx, cancel := b.graceful(ctx)
 		defer cancel()
@@ -574,7 +609,7 @@ func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 			_ = b.tg.sendTyping(typing, t.m.Chat.ID)
 			sleep(typing, b.timing.typingEvery)
 		}
-		b.deleteTemporary(sendCtx, t, id)
+		b.deleteTemporary(sendCtx, t, id, tried)
 	})
 	return func() {
 		stopTyping()
@@ -582,12 +617,15 @@ func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 	}
 }
 
-// send sends text in as many messages as it needs; the first answers replyTo.
-func (b *Bot) send(ctx context.Context, chat, replyTo int64, text string) (parts int, err error) {
+// send sends text in as many messages as it needs; the first answers replyTo. All of
+// it takes at most limit. A part that failed is tried again, the ones before it are not.
+func (b *Bot) send(ctx context.Context, limit time.Duration, chat, replyTo int64, text string) (parts int, err error) {
 	ctx, cancel := b.graceful(ctx)
 	defer cancel()
+	ctx, cancelLimit := context.WithTimeout(ctx, limit)
+	defer cancelLimit()
 	for _, part := range splitMessage(text, maxMessage) {
-		err = retry(ctx, sendAttempts, b.timing.retryBase, func() error {
+		err = b.retry(ctx, func() error {
 			_, err := b.tg.sendMessage(ctx, chat, part, replyTo, false)
 			return err
 		})
@@ -598,6 +636,22 @@ func (b *Bot) send(ctx context.Context, chat, replyTo int64, text string) (parts
 		replyTo = 0
 	}
 	return parts, nil
+}
+
+// retry repeats fn until it works, fails for good or ctx ends. It returns the last
+// error of fn.
+func (b *Bot) retry(ctx context.Context, fn func() error) error {
+	pause := b.timing.retryBase
+	for {
+		err := fn()
+		if !isRetryable(err) {
+			return err
+		}
+		if !sleep(ctx, max(pause, min(asCallError(err).retryAfter, b.timing.floodPause))) {
+			return err
+		}
+		pause = min(pause*2, b.timing.pauseMax)
+	}
 }
 
 // graceful returns a context that outlives the end of ctx by the grace time.
