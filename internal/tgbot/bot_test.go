@@ -56,7 +56,9 @@ func TestStatusMessageComesFirstAndGoesBeforeTheReply(t *testing.T) {
 	r.oneReply()
 
 	calls := r.tg.made("sendMessage", "sendChatAction", "deleteMessage")
-	first, last, beforeLast := calls[0], calls[len(calls)-1], calls[len(calls)-2]
+	// Without "typing": a cancelled request may still reach the server after the reply.
+	flow := r.tg.made("sendMessage", "deleteMessage")
+	first, last, beforeLast := calls[0], flow[len(flow)-1], flow[len(flow)-2]
 	if first.text() != textStatus || first.replyTo() != id {
 		t.Fatalf("first call = %+v, want the status as an answer to %d", first, id)
 	}
@@ -406,16 +408,10 @@ func TestOtherMessagesGetHelp(t *testing.T) {
 	}
 }
 
-// settled waits until the bot has taken every pushed update.
+// settled waits until the bot has finished and confirmed every pushed update.
 func (r *rig) settled() {
 	r.t.Helper()
-	r.tg.mu.Lock()
-	want := float64(9000 + len(r.tg.updates) + 1)
-	r.tg.mu.Unlock()
-	r.waitFor("all updates", func() bool {
-		calls := r.tg.made("getUpdates")
-		return len(calls) > 0 && calls[len(calls)-1].params["offset"] == want
-	})
+	r.waitFor("all updates", func() bool { return r.tg.unconfirmed() == 0 })
 }
 
 func TestStrangerIsRefusedAndNothingIsFetched(t *testing.T) {
