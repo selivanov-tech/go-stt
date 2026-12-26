@@ -89,34 +89,44 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 		broken string
 		outage time.Duration
 	}{
-		"reply":                               {"sendMessage", 5 * time.Second},
-		"reply, tries end during the drain":   {"sendMessage", 200 * time.Millisecond},
-		"getFile":                             {"getFile", 5 * time.Second},
-		"getFile, tries end during the drain": {"getFile", 200 * time.Millisecond},
+		"reply":                                {"sendMessage", time.Minute},
+		"reply, tries end during the drain":    {"sendMessage", 200 * time.Millisecond},
+		"download":                             {"getFile", time.Minute},
+		"download, tries end during the drain": {"getFile", 200 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {
-			broken := c.broken
-			r := newRig(t, func(c *Config) { c.DrainTimeout = 600 * time.Millisecond })
+			t.Parallel() // each one waits for the whole drain time
+			r := newRig(t, func(c *Config) { c.DrainTimeout = 3 * time.Second })
 			r.bot.timing.tgOutage = c.outage
 			g := gate(r.stt)
 			var down atomic.Bool
-			down.Store(broken == "getFile")
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
-				return method == broken && down.Load() && badGateway(w)
+				return method == c.broken && down.Load() && badGateway(w)
 			})
+			want := []string{"text job-1"}
 			r.tg.push(friend, voice())
-			r.start()
-			if broken == "sendMessage" {
-				r.waitJobs(1)
-				r.waitFor("the status message", func() bool { return len(r.tg.visible(friend)) == 1 })
-				down.Store(true)
-				time.AfterFunc(20*time.Millisecond, func() { g.release() }) // after the stop began
-			} else {
-				r.waitFor("a failed call", func() bool { return len(r.tg.made(broken)) > 0 })
-				g.release()
+			if c.broken == "getFile" { // the second download starts when the first job ends
+				want = append(want, "text job-2")
+				r.tg.push(friend, voice())
 			}
+			r.start()
+			r.waitJobs(1)
+			r.waitFor("the temporary messages", func() bool { return len(r.tg.visible(friend)) == len(want) })
+			down.Store(true)
+			before := len(r.tg.made(c.broken))
+
+			// The job ends after the stop began, so the outage and its limit do too.
+			go func() {
+				for !strings.Contains(r.log.String(), "bot stopping") {
+					time.Sleep(time.Millisecond)
+				}
+				g.release()
+			}()
 			if err := r.stop(); err != nil {
 				t.Fatal(err)
+			}
+			if len(r.tg.made(c.broken)) == before {
+				t.Fatal("no call failed during the stop")
 			}
 			if n := r.tg.unconfirmed(); n != 1 || !strings.Contains(r.log.String(), "left_for_next_start=1") {
 				t.Fatalf("%d unconfirmed updates, want 1; log:\n%s", n, r.log)
@@ -124,11 +134,14 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 
 			down.Store(false)
 			next := r.restarted()
-			next.bot.timing.tgOutage = 5 * time.Second
+			next.bot.timing.tgOutage = time.Minute
 			next.start()
 			next.settled()
-			if got := r.tg.visible(friend); !slices.Equal(got, []string{"text job-1"}) && !slices.Equal(got, []string{"text job-2"}) {
-				t.Fatalf("visible after the next start = %q", got)
+			if c.broken == "sendMessage" { // recognised once more
+				want = []string{"text job-2"}
+			}
+			if got := r.tg.visible(friend); !slices.Equal(got, want) {
+				t.Fatalf("visible after the next start = %q, want %q", got, want)
 			}
 		})
 	}
@@ -188,8 +201,10 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 		"getFile":     {"recording lost", []string{textFailed}},
 	} {
 		t.Run(broken, func(t *testing.T) {
+			t.Parallel()
 			r := newRig(t, nil)
-			r.bot.timing.tgOutage = shortOutage
+			r.patience = 30 * time.Second
+			r.bot.timing.tgOutage = 2 * time.Second // the attempts below need about 20 ms
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				return method == broken && (broken == "getFile" || n >= 2) && badGateway(w)
 			})
