@@ -639,14 +639,19 @@ func (b *Bot) send(ctx context.Context, limit time.Duration, chat, replyTo int64
 }
 
 // retry repeats fn until it works, fails for good or ctx ends. It returns the last
-// error of fn.
+// error of fn, but not that of an attempt cut off by ctx: the one before says more.
 func (b *Bot) retry(ctx context.Context, fn func() error) error {
 	pause := b.timing.retryBase
+	var last error
 	for {
 		err := fn()
+		if err != nil && ctx.Err() != nil && last != nil && !isPermanent(err) {
+			return last
+		}
 		if !isRetryable(err) {
 			return err
 		}
+		last = err
 		if !sleep(ctx, max(pause, min(asCallError(err).retryAfter, b.timing.floodPause))) {
 			return err
 		}

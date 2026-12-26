@@ -209,3 +209,17 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 		})
 	}
 }
+
+func TestReplyDoesNotWaitForTheStatusMessageToGo(t *testing.T) {
+	r := newRig(t, nil)
+	r.patience = 2 * time.Second // well under the limit for the deletion
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+		return method == "deleteMessage" && len(r.tg.replies()) == 0 && badGateway(w)
+	})
+	r.tg.push(friend, voice())
+	r.start()
+	r.settled()
+	r.waitFor("only the text in the chat", func() bool {
+		return slices.Equal(r.tg.visible(friend), []string{"Fixed text."})
+	})
+}
