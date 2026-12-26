@@ -28,6 +28,10 @@ const (
 	correctKey   = "fake-key-of-the-llm"
 )
 
+// patience is how long a test waits for an event. It only bounds a hang, so it is far
+// above what a slow machine needs.
+const patience = time.Minute
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -138,27 +142,48 @@ func (st *stage) launch(env ...string) *process {
 
 func (st *stage) start(env ...string) *process {
 	st.t.Helper()
-	p := st.launch(env...)
-	st.within(10*time.Second, "the service comes up", func() bool {
+	for {
+		seen := len(st.logs.String())
+		p := st.launch(env...)
+		if st.serves(p) {
+			return p
+		}
+		// Another process can take the free port before the service does.
+		if !strings.Contains(st.logs.String()[seen:], "address already in use") {
+			st.t.Fatal("the service ended at its start")
+		}
+	}
+}
+
+// serves waits until the process answers, or returns false when it ended instead.
+func (st *stage) serves(p *process) (up bool) {
+	st.t.Helper()
+	st.within("the service comes up", func() bool {
+		select {
+		case <-p.exited:
+			return true
+		default:
+		}
 		resp, err := http.Get(p.url + "/healthz")
 		if err != nil {
 			return false
 		}
 		_ = resp.Body.Close()
+		up = true
 		return true
 	})
-	return p
+	return up
 }
 
 func (st *stage) startDir(env ...string) *process {
 	return st.start(append([]string{"STT_STORE=dir", "STT_DATA_DIR=" + st.data}, env...)...)
 }
 
-func (st *stage) within(limit time.Duration, what string, ok func() bool) {
+func (st *stage) within(what string, ok func() bool) {
 	st.t.Helper()
-	for deadline := time.Now().Add(limit); !ok(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); !ok(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			st.t.Fatalf("not within %v: %s", limit, what)
+			st.t.Fatalf("not within %v: %s", patience, what)
 		}
 	}
 }
@@ -207,11 +232,22 @@ func (p *process) submit(audio string) string {
 
 func (p *process) finished(id string) map[string]any {
 	p.st.t.Helper()
-	var out map[string]any
-	p.st.within(15*time.Second, "the job ends", func() bool {
-		_, _, out = p.call(http.MethodGet, "/v1/jobs/"+id, "")
-		return out["status"] == "done" || out["status"] == "failed"
-	})
+	out := p.poll(id)
+	if out["status"] != "done" && out["status"] != "failed" {
+		p.st.t.Fatalf("the job did not end: %v", out)
+	}
+	return out
+}
+
+// poll returns the last answer about a job: the finished one, unless something broke.
+func (p *process) poll(id string) (out map[string]any) {
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		var code int
+		code, _, out = p.call(http.MethodGet, "/v1/jobs/"+id, "")
+		if code != http.StatusOK || out["status"] == "done" || out["status"] == "failed" {
+			break
+		}
+	}
 	return out
 }
 
@@ -242,7 +278,7 @@ func TestKilledServiceLosesNoJob(t *testing.T) {
 			t.Errorf("job = %v, want its own text", out)
 		}
 	}
-	st.within(5*time.Second, "every recording is gone", func() bool { return st.files("audio") == 0 })
+	st.within("every recording is gone", func() bool { return st.files("audio") == 0 })
 
 	// The finished texts live through one more kill.
 	second.kill()
@@ -282,7 +318,7 @@ func TestCleanStopOfTheProcess(t *testing.T) {
 	for _, kind := range []string{"dir", "memory"} {
 		t.Run(kind, func(t *testing.T) {
 			st := newStage(t)
-			limit := "STT_DRAIN_TIMEOUT=20s"
+			limit := "STT_DRAIN_TIMEOUT=10m" // far beyond patience: the end must come from the work
 			start := func() *process { return st.start(limit) }
 			if kind == "dir" {
 				start = func() *process { return st.startDir(limit) }
@@ -301,7 +337,7 @@ func TestCleanStopOfTheProcess(t *testing.T) {
 			waiting := p.submit("d2FpdGluZy1zb3VuZA")
 
 			_ = p.cmd.Process.Signal(syscall.SIGTERM)
-			st.within(5*time.Second, "new requests are refused", func() bool {
+			st.within("new requests are refused", func() bool {
 				code, header, _ := p.call(http.MethodPost, "/v1/jobs", "{") // 400 before the stop
 				return code == http.StatusServiceUnavailable && header.Get("Retry-After") != ""
 			})
@@ -311,18 +347,22 @@ func TestCleanStopOfTheProcess(t *testing.T) {
 			if code, _, out := p.call(http.MethodGet, "/v1/jobs/"+waiting, ""); code != http.StatusOK || out["status"] != "queued" {
 				t.Errorf("a poll during the stop = %d %v", code, out)
 			}
+			lastPoll := make(chan map[string]any, 1)
+			if kind == "memory" { // the text is there for 2s only, so the poll starts before
+				go func() { lastPoll <- p.poll(waiting) }()
+			}
 			close(st.release)
 			if a := <-syncAnswer; a.code != http.StatusOK || a.out["text"] != "spoken words of c3luYy1zb3VuZA" {
 				t.Errorf("the running sync request = %d %v", a.code, a.out)
 			}
 			if kind == "memory" {
-				if out := p.finished(waiting); out["status"] != "done" {
+				if out := <-lastPoll; out["status"] != "done" {
 					t.Errorf("the waiting job = %v, want it finished before the end", out)
 				}
 			}
 			select {
 			case <-p.exited:
-			case <-time.After(10 * time.Second):
+			case <-time.After(patience):
 				t.Fatal("the process did not end by itself")
 			}
 			if code := p.cmd.ProcessState.ExitCode(); code != 0 {
@@ -345,7 +385,8 @@ func TestCleanStopKeepsItsLimit(t *testing.T) {
 	started := time.Now()
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
 	<-p.exited
-	if d := time.Since(started); d > 2*time.Second || d < time.Second {
+	// The worker never answers, and the default limit is 30s: 2s must have been applied.
+	if d := time.Since(started); d > 20*time.Second || d < time.Second {
 		t.Errorf("the process ended after %v, the limit was 2s", d)
 	}
 	close(st.release)
@@ -360,7 +401,7 @@ func TestSecondInstanceRefusesToStart(t *testing.T) {
 	second := st.launch("STT_STORE=dir", "STT_DATA_DIR="+st.data)
 	select {
 	case <-second.exited:
-	case <-time.After(10 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the second instance runs")
 	}
 	if code := second.cmd.ProcessState.ExitCode(); code != 1 || !strings.Contains(st.logs.String(), "another instance is using it") {

@@ -33,7 +33,7 @@ func rawPost(t *testing.T, ts, path, body string, contentLength int) net.Conn {
 // untilServed waits until both routes accept a request again.
 func untilServed(t *testing.T, base string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if code, _, _ := post(t, base+"/v1/transcribe", validBody); code != http.StatusOK {
 			continue
 		}
@@ -42,7 +42,7 @@ func untilServed(t *testing.T, base string) {
 			return
 		}
 	}
-	t.Fatal("a bad client still holds the only place after 5s")
+	t.Fatalf("a bad client still holds the only place after %v", patience)
 }
 
 func TestUnfinishedBodyFreesThePlace(t *testing.T) {
@@ -53,7 +53,7 @@ func TestUnfinishedBodyFreesThePlace(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		untilServed(t, ts.URL)
 
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(patience))
 		answer, err := io.ReadAll(conn)
 		if err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 400 ") {
 			t.Errorf("%s: answer %.40q, %v; want 400 and a closed connection", path, answer, err)
@@ -79,8 +79,8 @@ func bigFirst() (http.HandlerFunc, <-chan struct{}) {
 }
 
 func TestUnreadAnswerFreesThePlace(t *testing.T) {
-	// The write deadline is far away: only leaving before the answer can free the place.
-	api.SetTimeouts(t, time.Minute, time.Minute)
+	// The write deadline is far beyond untilServed: only leaving before the answer can free the place.
+	api.SetTimeouts(t, time.Minute, 10*patience)
 	worker, arrived := bigFirst()
 	ts := startServer(t, config.Config{QueueWorkers: 1}, worker, llmAnswer(fixedText))
 	conn := rawPost(t, ts.URL, "/v1/transcribe", validBody, len(validBody))
@@ -97,7 +97,7 @@ func TestUnreadAnswerIsCutOff(t *testing.T) {
 	<-arrived
 	untilServed(t, ts.URL)
 	time.Sleep(time.Second) // past the write deadline
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(patience))
 	if n, err := io.Copy(io.Discard, conn); n >= bigAnswer || isTimeout(err) {
 		t.Errorf("read %d bytes, %v; want the server to give up and close", n, err)
 	}

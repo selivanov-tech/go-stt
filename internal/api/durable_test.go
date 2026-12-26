@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +31,8 @@ type service struct {
 	*httptest.Server
 	api     *api.Server
 	backend *store.Backend
-	stop    func() // like a killed process: nothing is finished, the directory is free again
+	bodies  *atomic.Int64 // requests whose body is being read or was read: they have a place
+	stop    func()        // like a killed process: nothing is finished, the directory is free again
 }
 
 // startOn runs a server with the given store. With STT_STORE=dir it recovers first.
@@ -44,7 +47,11 @@ func startOn(t *testing.T, cfg config.Config, b *store.Backend, workerURL, llmUR
 			t.Fatal(err)
 		}
 	}
-	ts := httptest.NewServer(s.Routes())
+	bodies, routes := new(atomic.Int64), s.Routes()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &watchedBody{ReadCloser: r.Body, first: func() { bodies.Add(1) }}
+		routes.ServeHTTP(w, r)
+	}))
 	stopped := false
 	stop := func() {
 		if stopped {
@@ -57,7 +64,19 @@ func startOn(t *testing.T, cfg config.Config, b *store.Backend, workerURL, llmUR
 		_ = b.Close()
 	}
 	t.Cleanup(stop)
-	return &service{Server: ts, api: s, backend: b, stop: stop}
+	return &service{Server: ts, api: s, backend: b, bodies: bodies, stop: stop}
+}
+
+// watchedBody reports the first read, which follows the admission of the request.
+type watchedBody struct {
+	io.ReadCloser
+	once  sync.Once
+	first func()
+}
+
+func (b *watchedBody) Read(p []byte) (int, error) {
+	b.once.Do(b.first)
+	return b.ReadCloser.Read(p)
 }
 
 func openData(t *testing.T, path string) *store.Backend {
@@ -80,14 +99,24 @@ func dirConfig() config.Config {
 	return config.Config{Store: config.StoreDir, QueueWorkers: 1, QueueBuffer: 8}
 }
 
-// eventually waits for a condition that follows shortly after something visible.
+// eventually waits for a condition.
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); !ok(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("not within 5s: %s", what)
+			t.Fatalf("not within %v: %s", patience, what)
 		}
 	}
+}
+
+// waitJobWithToken is waitJobAs with the patience of the other waits.
+func waitJobWithToken(t *testing.T, base string, id any) (out map[string]any) {
+	t.Helper()
+	eventually(t, "the job ends", func() bool {
+		_, _, out = call(t, http.MethodGet, base+"/v1/jobs/"+id.(string), "", "Bearer "+botToken)
+		return out["status"] == "done" || out["status"] == "failed"
+	})
+	return out
 }
 
 func filesIn(t *testing.T, dir string) []string {
@@ -206,7 +235,7 @@ func TestAStoredJobRunsAsItWasSent(t *testing.T) {
 		got <- req
 		recognize(rawText)(w, r)
 	}), "http://127.0.0.1:1")
-	waitJobAs(t, second.URL, "Bearer "+otherToken, id)
+	waitJobWithToken(t, second.URL, id)
 	want := map[string]any{"audio_base64": "not base64 at all", "audio_url": "http://x/?sig=1", "language": "ru", "model": "m1", "engine": "mock"}
 	if req := <-got; !maps.Equal(req, want) {
 		t.Errorf("the worker got %v, want %v", req, want)
@@ -226,7 +255,7 @@ func TestJobAnswerHasOnlyTheOldFields(t *testing.T) {
 	if got := slices.Sorted(maps.Keys(submitted)); !slices.Equal(got, []string{"job_id", "status"}) {
 		t.Errorf("202 has the fields %v", got)
 	}
-	out := waitJobAs(t, ts.URL, "Bearer "+botToken, submitted["job_id"])
+	out := waitJobWithToken(t, ts.URL, submitted["job_id"])
 	want := []string{"audio_duration_s", "corrected_text", "correction", "detected_language", "engine", "job_id", "latency_ms", "model", "segments", "status", "text"}
 	if got := slices.Sorted(maps.Keys(out)); !slices.Equal(got, want) {
 		t.Errorf("a finished job has the fields %v, want %v", got, want)
@@ -279,17 +308,26 @@ func TestLostWorker(t *testing.T) {
 	}
 }
 
-func TestUnreachableWorker(t *testing.T) {
-	api.SetPatience(t, 700*time.Millisecond, 20*time.Millisecond)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
+// nobody refuses every connection: the port is reserved and nothing listens there.
+const nobody = "127.0.0.1:1"
 
+// closedPort returns an address that refuses connections until somebody listens there.
+// The system gives ports of this range to nobody who did not ask for that very one.
+func closedPort(t *testing.T) string {
+	t.Helper()
+	for {
+		addr := fmt.Sprintf("127.0.0.1:%d", 10000+rand.IntN(20000))
+		if l, err := net.Listen("tcp", addr); err == nil {
+			_ = l.Close()
+			return addr
+		}
+	}
+}
+
+func TestUnreachableWorker(t *testing.T) {
 	t.Run("dir, never back", func(t *testing.T) {
-		s := startOn(t, dirConfig(), openData(t, t.TempDir()+"/data"), "http://"+addr, "http://"+addr)
+		api.SetPatience(t, 700*time.Millisecond, 20*time.Millisecond)
+		s := startOn(t, dirConfig(), openData(t, t.TempDir()+"/data"), "http://"+nobody, "http://"+nobody)
 		started := time.Now()
 		_, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
 		out := waitJob(t, s.URL, submitted["job_id"])
@@ -298,22 +336,23 @@ func TestUnreachableWorker(t *testing.T) {
 		}
 	})
 	t.Run("memory", func(t *testing.T) {
+		api.SetPatience(t, time.Hour, 20*time.Millisecond) // a job that waited would never end here
 		b, _ := store.Build("memory")
-		s := startOn(t, config.Config{QueueWorkers: 1}, b, "http://"+addr, "http://"+addr)
-		started := time.Now()
+		s := startOn(t, config.Config{QueueWorkers: 1}, b, "http://"+nobody, "http://"+nobody)
 		_, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
-		out := waitJob(t, s.URL, submitted["job_id"])
-		if d := time.Since(started); out["status"] != "failed" || d > 500*time.Millisecond {
-			t.Fatalf("job = %v after %v, want failed at once", out, d)
+		if out := waitJob(t, s.URL, submitted["job_id"]); out["status"] != "failed" {
+			t.Fatalf("job = %v, want failed at once", out)
 		}
 	})
 	t.Run("dir, back in time", func(t *testing.T) {
+		api.SetPatience(t, time.Hour, 20*time.Millisecond)
+		addr := closedPort(t)
 		s := startOn(t, dirConfig(), openData(t, t.TempDir()+"/data"), "http://"+addr, "http://"+addr)
 		_, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
 		eventually(t, "the job runs", func() bool {
 			return recordOf(t, s.backend, submitted["job_id"]).Status == job.StatusRunning
 		})
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond) // for some refused calls; the test does not fail without them
 		l, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatal(err)
@@ -331,36 +370,40 @@ func TestUnreachableWorker(t *testing.T) {
 }
 
 func TestFinishedJobsExpireOnlyInTheDirectory(t *testing.T) {
+	const ttl = 300 * time.Millisecond
 	worker := serve(t, recognize(rawText))
 	for _, kind := range []string{"dir", "memory"} {
 		t.Run(kind, func(t *testing.T) {
 			path := t.TempDir() + "/data"
 			cfg := dirConfig()
-			cfg.Store, cfg.JobTTL = kind, 300*time.Millisecond
-			b := openData(t, path)
-			if kind == "memory" {
-				_ = b.Close()
-				b, _ = store.Build(kind)
-			}
+			cfg.Store, cfg.JobTTL = kind, ttl
+			b := backendOf(t, kind, path)
+			// A poll can come too late to see the finished job, so the store reports it.
+			finished := make(chan time.Time, 1)
+			b.Jobs = failingJobs{b.Jobs, func(j job.Job) bool {
+				if j.Status == job.StatusDone {
+					finished <- j.FinishedAt
+				}
+				return false
+			}}
 			s := startOn(t, cfg, b, worker, worker)
 			_, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
-			waitJob(t, s.URL, submitted["job_id"])
+			at := <-finished
 			status := func() int {
-				resp, err := http.Get(s.URL + "/v1/jobs/" + submitted["job_id"].(string))
-				if err != nil {
-					t.Fatal(err)
-				}
-				_ = resp.Body.Close()
-				return resp.StatusCode
+				code, _, _ := call(t, http.MethodGet, s.URL+"/v1/jobs/"+submitted["job_id"].(string), "")
+				return code
 			}
 			if kind == "memory" {
-				time.Sleep(900 * time.Millisecond)
+				time.Sleep(3 * ttl)
 				if code := status(); code != http.StatusOK {
 					t.Fatalf("a job in memory = %d after the limit, want 200", code)
 				}
 				return
 			}
 			eventually(t, "the job is gone", func() bool { return status() == http.StatusNotFound })
+			if age := time.Since(at); age < ttl {
+				t.Errorf("the job is gone %v after its end, want %v or more", age, ttl)
+			}
 			if left := filesIn(t, path+"/jobs"); len(left) != 0 {
 				t.Fatalf("files stay: %v", left)
 			}
