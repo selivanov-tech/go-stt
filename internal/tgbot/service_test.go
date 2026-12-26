@@ -182,11 +182,12 @@ func TestWithTheRealService(t *testing.T) {
 		hold.Store(&held)
 		defer hold.Store(nil)
 		r, log := withService(t, token, "STT_QUEUE_WORKERS=1", "STT_QUEUE_BUFFER=0")
+		r.bot.allowed[friend2] = true // recordings of one chat never meet at the service
 		before := transcriptions.Load()
 		first := r.tg.push(friend, voice())
 		r.start()
 		r.waitFor("the first job", func() bool { return transcriptions.Load() == before+1 })
-		second := r.tg.push(friend, voice())
+		second := r.tg.push(friend2, voice())
 		r.waitFor("the refusal", func() bool { return len(r.tg.replies()) == 1 })
 		release()
 		r.waitFor("the first reply", func() bool { return len(r.tg.replies()) == 2 })

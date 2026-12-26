@@ -77,17 +77,32 @@ func TestTooLongText(t *testing.T) {
 
 func TestRefusalsOncePerHourAndBounded(t *testing.T) {
 	r, now := newRefusals(), time.Unix(0, 0)
-	if !r.due(1, now) || r.due(1, now.Add(59*time.Minute)) || !r.due(1, now.Add(time.Hour)) {
+	due := func(chat int64, now time.Time) bool { // a refusal that is sent
+		ok := r.begin(chat, now)
+		if ok {
+			r.end(chat, now, true)
+		}
+		return ok
+	}
+	if !due(1, now) || due(1, now.Add(59*time.Minute)) || !due(1, now.Add(time.Hour)) {
 		t.Fatal("want one refusal per hour")
 	}
 	now = now.Add(time.Hour)
 	for id := int64(2); id < 3*maxRefusals; id++ {
-		r.due(id, now)
+		due(id, now)
 	}
 	if len(r.last) != maxRefusals {
 		t.Fatalf("remembers %d chats, want at most %d", len(r.last), maxRefusals)
 	}
-	if !r.due(1, now.Add(2*time.Hour)) || len(r.last) != 1 {
+	if !due(1, now.Add(2*time.Hour)) || len(r.last) != 1 {
 		t.Fatalf("old entries not dropped: %d left", len(r.last))
+	}
+	later := now.Add(4 * time.Hour)
+	if !r.begin(5, later) || r.begin(5, later) {
+		t.Fatal("want no second refusal while the first is being sent")
+	}
+	r.end(5, later, false)
+	if !r.begin(5, later) {
+		t.Fatal("a refusal that was not sent counts")
 	}
 }

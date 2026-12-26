@@ -26,7 +26,7 @@ type callError struct {
 	op         string // "telegram getFile", "stt submit"
 	kind       errKind
 	code       int           // HTTP status, for kindHTTP
-	retryAfter time.Duration // what a 429 asked for
+	retryAfter time.Duration // what a 429 or 503 asked for
 	tooBig     bool          // Telegram refused the file for its size
 }
 
@@ -74,6 +74,10 @@ func isRetryable(err error) bool {
 	return ce != nil && ce.retryable()
 }
 
+// maxRetryAfter bounds the wait Telegram may ask for: one chat over its limit must not
+// hold back the confirmation of everybody's updates for hours.
+const maxRetryAfter = 5 * time.Minute
+
 // retry runs fn up to attempts times while its error is worth retrying.
 func retry(ctx context.Context, attempts int, base time.Duration, fn func() error) error {
 	for i := 1; ; i++ {
@@ -82,7 +86,9 @@ func retry(ctx context.Context, attempts int, base time.Duration, fn func() erro
 			return err
 		}
 		wait := base << (i - 1)
-		if ra := asCallError(err).retryAfter; ra > 0 {
+		if ra := asCallError(err).retryAfter; ra > maxRetryAfter {
+			return err
+		} else if ra > 0 {
 			wait = ra
 		}
 		if !sleep(ctx, wait) {
