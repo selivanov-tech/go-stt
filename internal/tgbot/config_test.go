@@ -27,7 +27,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Token.reveal() != testToken || len(cfg.AllowedChats) != 0 || cfg.STTURL != "http://127.0.0.1:8080" ||
-		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" {
+		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" ||
+		cfg.QueuePerChat != 10 || cfg.QueueTotal != 30 || cfg.DrainTimeout != time.Minute {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -45,12 +46,16 @@ func TestLoadConfigValues(t *testing.T) {
 		"TGBOT_WORKERS":           "4",
 		"TGBOT_JOB_TIMEOUT":       "5m",
 		"TGBOT_MAX_AUDIO_SECONDS": "600",
+		"TGBOT_QUEUE_PER_CHAT":    "3",
+		"TGBOT_QUEUE_TOTAL":       "7",
+		"TGBOT_DRAIN_TIMEOUT":     "0",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Token.reveal() != testToken || fmt.Sprint(cfg.AllowedChats) != "[101 102]" || cfg.STTURL != "http://stt:8080" ||
-		cfg.Language != "en" || cfg.Workers != 4 || cfg.JobTimeout != 5*time.Minute || cfg.MaxAudio != 10*time.Minute {
+		cfg.Language != "en" || cfg.Workers != 4 || cfg.JobTimeout != 5*time.Minute || cfg.MaxAudio != 10*time.Minute ||
+		cfg.QueuePerChat != 3 || cfg.QueueTotal != 7 || cfg.DrainTimeout != 0 {
 		t.Fatalf("unexpected values: %+v", cfg)
 	}
 }
@@ -71,6 +76,9 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 		"stt url":            {"TGBOT_TOKEN": testToken, "TGBOT_STT_URL": "ftp://" + bad},
 		"workers":            {"TGBOT_TOKEN": testToken, "TGBOT_WORKERS": "99"},
 		"job timeout":        {"TGBOT_TOKEN": testToken, "TGBOT_JOB_TIMEOUT": bad},
+		"queue per chat":     {"TGBOT_TOKEN": testToken, "TGBOT_QUEUE_PER_CHAT": "0"},
+		"queue total":        {"TGBOT_TOKEN": testToken, "TGBOT_QUEUE_TOTAL": "51"},
+		"drain timeout":      {"TGBOT_TOKEN": testToken, "TGBOT_DRAIN_TIMEOUT": "-1s"},
 		"max audio":          {"TGBOT_TOKEN": testToken, "TGBOT_MAX_AUDIO_SECONDS": "-1"},
 	}
 	for name, vars := range cases {

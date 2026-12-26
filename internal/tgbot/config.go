@@ -45,7 +45,10 @@ type Config struct {
 	STTURL       string        // go-stt base URL, no trailing slash
 	STTToken     Secret        // bearer token for go-stt; empty means none is sent
 	Language     string        // language sent with every job
-	Workers      int           // messages handled at once
+	Workers      int           // recordings handled at once, one per chat
+	QueuePerChat int           // recordings of one chat that may wait beside the running one
+	QueueTotal   int           // the same for all chats together
+	DrainTimeout time.Duration // for accepted work at shutdown
 	JobTimeout   time.Duration // cap for one recording, resend included
 	MaxAudio     time.Duration // longest recording accepted; 0 means no limit
 }
@@ -84,6 +87,20 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if err != nil || workers < 1 || workers > 8 {
 		return Config{}, errors.New("TGBOT_WORKERS must be a number from 1 to 8")
 	}
+	// Workers and waiting recordings together must stay well under maxWindow, or
+	// messages that need no worker would wait too.
+	perChat, err := strconv.Atoi(get("TGBOT_QUEUE_PER_CHAT", "10"))
+	if err != nil || perChat < 1 || perChat > 50 {
+		return Config{}, errors.New("TGBOT_QUEUE_PER_CHAT must be a number from 1 to 50")
+	}
+	total, err := strconv.Atoi(get("TGBOT_QUEUE_TOTAL", "30"))
+	if err != nil || total < 1 || total > 50 {
+		return Config{}, errors.New("TGBOT_QUEUE_TOTAL must be a number from 1 to 50")
+	}
+	drain, err := time.ParseDuration(get("TGBOT_DRAIN_TIMEOUT", "60s"))
+	if err != nil || drain < 0 {
+		return Config{}, errors.New("TGBOT_DRAIN_TIMEOUT must be a duration such as 60s, or 0")
+	}
 	jobTimeout, err := time.ParseDuration(get("TGBOT_JOB_TIMEOUT", "30m"))
 	if err != nil || jobTimeout <= 0 {
 		return Config{}, errors.New("TGBOT_JOB_TIMEOUT must be a positive duration such as 30m")
@@ -100,6 +117,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		STTToken:     sttToken,
 		Language:     get("TGBOT_LANGUAGE", "ru"),
 		Workers:      workers,
+		QueuePerChat: perChat,
+		QueueTotal:   total,
+		DrainTimeout: drain,
 		JobTimeout:   jobTimeout,
 		MaxAudio:     time.Duration(maxSeconds) * time.Second,
 	}, nil
