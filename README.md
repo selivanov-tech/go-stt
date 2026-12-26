@@ -242,16 +242,22 @@ TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
 | `TGBOT_STT_URL` | `http://127.0.0.1:8080` | go-stt base URL |
 | `TGBOT_STT_TOKEN` / `TGBOT_STT_TOKEN_FILE` | — | bearer token for go-stt, or a file that holds it; set at most one; without it no `Authorization` header is sent |
 | `TGBOT_LANGUAGE` | `ru` | language sent with every job |
-| `TGBOT_WORKERS` | `2` | messages handled at once (1–8); more wait at Telegram |
+| `TGBOT_WORKERS` | `2` | recordings handled at once (1–8), at most one per chat; more wait in the bot's queue |
+| `TGBOT_QUEUE_PER_CHAT` | `10` | recordings of one chat that may wait beside the running one (1–50); the next one is refused |
+| `TGBOT_QUEUE_TOTAL` | `30` | recordings of all chats that may wait beside the running ones (1–50) |
+| `TGBOT_DRAIN_TIMEOUT` | `60s` | how long the bot finishes accepted recordings after `SIGTERM` (Go duration) |
 | `TGBOT_JOB_TIMEOUT` | `30m` | cap for one recording (Go duration) |
 | `TGBOT_MAX_AUDIO_SECONDS` | `0` | refuse longer recordings before download; `0` means no limit; a document has no known length, so it is not checked |
 
 - **Access.** Private chats only. A chat outside the list gets one refusal per hour with its own chat id, and nothing it sent is downloaded. To add a person, let them write to the bot and put the id they see on the list. Groups are ignored.
 - **Input.** Voice notes, audio files, video notes, and documents of type `audio/*` or `application/ogg`, up to 20 MB (the Bot API download limit).
-- **Reply.** Jobs are sent with `correct: true`. The bot answers with `corrected_text`; when correction is not `done`, it sends `text` with a note. Replies are plain text, split at 4096 characters. A `429` or `503` from the service becomes "try again in a minute"; a job lost in a service restart is sent again once.
+- **Reply.** Jobs are sent with `correct: true`. The bot answers with `corrected_text`; when correction is not `done`, it sends `text` with a note. Replies are plain text, split at 4096 characters. A `429` from the service becomes "try again in a minute". A `503` or a broken connection means that the service restarts: the bot sends the job again for up to 5 minutes. A job lost in a service restart is sent again once.
 - **Service token.** Give the bot the token alone, without the consumer name. When go-stt answers `401`, the user gets the general error, nothing is retried, and the log shows `outcome=stt_unauthorized`.
 - **Privacy.** Audio stays in memory. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
-- **Shutdown.** `SIGTERM` gives running work 4 s, then removes the temporary messages and asks those users to send the recording again. It takes up to 9 s in all.
+- **Queue.** Recordings of one chat are handled one after another; different chats run side by side. A recording that has to wait gets a message at once. Text messages and refusals never wait for a recording. A waiting recording is a file id in memory: its audio is downloaded when its turn comes.
+- **Shutdown.** On `SIGTERM` the bot takes no new messages and finishes the accepted ones within `TGBOT_DRAIN_TIMEOUT`. It then removes its temporary messages and exits, at most 9 s later. Give the container more than both together (`docker run --stop-timeout 75` for the default). What it did not finish stays with Telegram, and the next start handles it; the user does nothing.
+- **Restart.** An update is confirmed to Telegram only when it and every earlier one are finished. So a crash loses no recording, but a message answered while an earlier one was unfinished is answered again. Telegram keeps unconfirmed updates for 24 hours and shows the bot the oldest 100: beyond that, new messages wait until the oldest is finished.
+- **A recording that crashes the bot** comes back after every restart, for up to 24 hours. It looks like this in the log: restarts, each with the same `count` in the line `updates pending at start`. The last `recording started` lines before the restart show which recordings were running. The likely cause is a memory limit that is too low.
 
 The service image holds the bot too, as `/tg-bot`. It runs in its own container, with the health check off, because that check asks go-stt:
 
