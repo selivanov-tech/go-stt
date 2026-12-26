@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -66,8 +67,13 @@ func (r *rig) answersTo(message int64) []string {
 	return out
 }
 
-// restarted is a new bot process between the same two fakes.
+// restarted is a new bot process between the same two fakes. Telegram gets a new address:
+// closing the old one waits for requests the stopped bot gave up on, so none of them can
+// be served later as if Telegram had recovered.
 func (r *rig) restarted() *rig {
+	r.tg.Close()
+	r.tg.Server = httptest.NewServer(r.tg)
+	r.t.Cleanup(r.tg.Close)
 	next := *r
 	next.log = &syncBuffer{}
 	next.bot = newBot(r.bot.cfg, slog.New(slog.NewTextHandler(next.log, nil)), r.tg.URL)

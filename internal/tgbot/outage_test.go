@@ -132,8 +132,8 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 				t.Fatalf("%d unconfirmed updates, want 1; log:\n%s", n, r.log)
 			}
 
-			down.Store(false)
 			next := r.restarted()
+			down.Store(false) // after the last request of the stopped bot
 			next.bot.timing.tgOutage = time.Minute
 			next.start()
 			next.settled()
