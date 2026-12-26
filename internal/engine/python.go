@@ -73,13 +73,16 @@ func (e *PythonEngine) Transcribe(ctx context.Context, audio AudioRef, opts Opti
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return Result{}, fmt.Errorf("worker call failed: %w", err)
+		return Result{}, &CallError{Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return Result{}, &WorkerError{Code: resp.StatusCode, Body: string(data)}
+	}
+	if err != nil {
+		return Result{}, &CallError{Err: err}
 	}
 
 	var out Result

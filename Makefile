@@ -62,7 +62,7 @@ up: build
 down:
 	@if [ -f "$(PID_FILE)" ] && kill -0 "$$(cat "$(PID_FILE)")" 2>/dev/null; then \
 		kill "$$(cat "$(PID_FILE)")"; \
-		for i in $$(seq 1 20); do kill -0 "$$(cat "$(PID_FILE)")" 2>/dev/null || break; sleep 1; done; \
+		for i in $$(seq 1 40); do kill -0 "$$(cat "$(PID_FILE)")" 2>/dev/null || break; sleep 1; done; \
 		echo "go-stt stopped"; \
 	else \
 		echo "go-stt is not running"; \

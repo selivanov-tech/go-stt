@@ -33,7 +33,7 @@ func rawPost(t *testing.T, ts, path, body string, contentLength int) net.Conn {
 // untilServed waits until both routes accept a request again.
 func untilServed(t *testing.T, base string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if code, _, _ := post(t, base+"/v1/transcribe", validBody); code != http.StatusOK {
 			continue
 		}
@@ -42,18 +42,25 @@ func untilServed(t *testing.T, base string) {
 			return
 		}
 	}
-	t.Fatal("a bad client still holds the only place after 5s")
+	t.Fatalf("a bad client still holds the only place after %v", patience)
+}
+
+// startInMemory is startServer with a view of the requests at work.
+func startInMemory(t *testing.T, cfg config.Config, worker http.HandlerFunc) *service {
+	t.Helper()
+	return startOn(t, cfg, backendOf(t, "memory", ""), serve(t, worker), serve(t, llmAnswer(fixedText)))
 }
 
 func TestUnfinishedBodyFreesThePlace(t *testing.T) {
 	api.SetTimeouts(t, 300*time.Millisecond, time.Minute)
-	ts := startServer(t, config.Config{QueueWorkers: 1}, recognize(strings.Repeat("word ", 1000)), llmAnswer(fixedText))
+	ts := startInMemory(t, config.Config{QueueWorkers: 1}, recognize(strings.Repeat("word ", 1000)))
 	for _, path := range routes {
+		before := ts.bodies.Load()
 		conn := rawPost(t, ts.URL, path, validBody, len(validBody)+10)
-		time.Sleep(50 * time.Millisecond)
+		eventually(t, "the bad client has the place", func() bool { return ts.bodies.Load() > before })
 		untilServed(t, ts.URL)
 
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(patience))
 		answer, err := io.ReadAll(conn)
 		if err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 400 ") {
 			t.Errorf("%s: answer %.40q, %v; want 400 and a closed connection", path, answer, err)
@@ -79,8 +86,8 @@ func bigFirst() (http.HandlerFunc, <-chan struct{}) {
 }
 
 func TestUnreadAnswerFreesThePlace(t *testing.T) {
-	// The write deadline is far away: only leaving before the answer can free the place.
-	api.SetTimeouts(t, time.Minute, time.Minute)
+	// The write deadline is far beyond untilServed: only leaving before the answer can free the place.
+	api.SetTimeouts(t, time.Minute, 10*patience)
 	worker, arrived := bigFirst()
 	ts := startServer(t, config.Config{QueueWorkers: 1}, worker, llmAnswer(fixedText))
 	conn := rawPost(t, ts.URL, "/v1/transcribe", validBody, len(validBody))
@@ -90,14 +97,15 @@ func TestUnreadAnswerFreesThePlace(t *testing.T) {
 }
 
 func TestUnreadAnswerIsCutOff(t *testing.T) {
-	api.SetTimeouts(t, time.Minute, 300*time.Millisecond)
+	api.SetTimeouts(t, time.Minute, time.Second)
 	worker, arrived := bigFirst()
-	ts := startServer(t, config.Config{QueueWorkers: 1}, worker, llmAnswer(fixedText))
+	ts := startInMemory(t, config.Config{QueueWorkers: 1}, worker)
 	conn := rawPost(t, ts.URL, "/v1/transcribe", validBody, len(validBody))
 	<-arrived
 	untilServed(t, ts.URL)
-	time.Sleep(time.Second) // past the write deadline
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	// Reading before that would let the answer through.
+	eventually(t, "the server gives up on the answer", func() bool { return ts.active.Load() == 0 })
+	_ = conn.SetReadDeadline(time.Now().Add(patience))
 	if n, err := io.Copy(io.Discard, conn); n >= bigAnswer || isTimeout(err) {
 		t.Errorf("read %d bytes, %v; want the server to give up and close", n, err)
 	}

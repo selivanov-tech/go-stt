@@ -1,6 +1,6 @@
 # go-stt
 
-The Go half of **stt-service**: an HTTP speech-to-text service with a sync path for dictation, an async job queue for batch work, a bounded job store, and a supervisor that boots the Python model worker so the whole local stack starts with one command. Models live in the sibling repo [py-stt](https://github.com/selivanov-tech/py-stt); this service never imports Python.
+The Go half of **stt-service**: an HTTP speech-to-text service with a sync path for dictation, an async job queue for batch work, a job store in memory or on disk, and a supervisor that boots the Python model worker so the whole local stack starts with one command. Models live in the sibling repo [py-stt](https://github.com/selivanov-tech/py-stt); this service never imports Python.
 
 [![CI](https://github.com/selivanov-tech/go-stt/actions/workflows/ci.yml/badge.svg)](https://github.com/selivanov-tech/go-stt/actions/workflows/ci.yml)
 
@@ -8,7 +8,7 @@ Module `github.com/selivanov-tech/go-stt` · Go 1.26 · standard library only (n
 
 ## Status
 
-**Local models run end to end.** HTTP API, in-process worker pool, in-memory job store, worker supervision, config validation, graceful shutdown, tests and CI are in place. Real local models run through the Python worker: MLX Whisper and Parakeet on Apple Silicon, faster-whisper on CPU. Transcripts come back with timed segments, and `make up` keeps the stack running in the background. What is still a stub is listed under Roadmap; the code says so too (`CloudEngine` and the sqlite/postgres store return "not implemented").
+**Local models run end to end.** HTTP API, in-process queue, job store in memory or in a directory that survives a restart, worker supervision, config validation, clean stop, tests and CI are in place. Real local models run through the Python worker: MLX Whisper and Parakeet on Apple Silicon, faster-whisper on CPU. Transcripts come back with timed segments, and `make up` keeps the stack running in the background. What is still a stub is listed under Roadmap; the code says so too (`CloudEngine` and the sqlite/postgres store return "not implemented").
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     subgraph gostt ["go-stt"]
         api["HTTP API<br/>/healthz · /v1/engines<br/>/v1/transcribe (sync)<br/>/v1/jobs · /v1/jobs/{id} (async)"]
         queue["in-process worker pool<br/>bounded, ctx-cancelled shutdown"]
-        store["job store<br/>memory (bounded) · sqlite/postgres (stub)"]
+        store["jobs and audio<br/>memory · directory · sqlite/postgres (stub)"]
         engine{{"engine router<br/>python:&lt;key&gt; · cloud (stub)"}}
         sup["supervisor<br/>starts + health-checks the worker"]
         api --> queue --> engine
@@ -68,7 +68,7 @@ Several engines on one recording, side by side: `make compare` in py-stt.
 | `GET` | `/version` | `commit` and `build_time` of the build |
 | `GET` | `/v1/engines` | the worker's engines: spec, default model, languages, status (`available` · `not installed` · `stub` · `built-in`), and which are loaded; `502` when the worker is down |
 | `POST` | `/v1/transcribe` | sync transcribe; blocks until the engine answers (`STT_ENGINE_TIMEOUT`, default 30 min) |
-| `POST` | `/v1/jobs` | enqueue; returns `202 {job_id, status:"queued"}`; `503` when the queue is shut down |
+| `POST` | `/v1/jobs` | enqueue; returns `202 {job_id, status:"queued"}`; `503` with `Retry-After` when the service is stopping or cannot store the job |
 | `GET` | `/v1/jobs/{id}` | job state `queued · running · done · failed`; when done: text, engine, model, detected language, audio duration, segments, latency |
 
 Request body (both transcribe routes), one audio field required:
@@ -135,13 +135,39 @@ The log names the consumer of each request (`consumer=bot`), never the token. Jo
 
 ### Limits
 
-`STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. A steady stream of sync calls can therefore keep jobs waiting. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is shutting down.
+`STT_QUEUE_WORKERS` transcriptions run at once, counted over both routes. A free slot goes to a waiting `/v1/transcribe` call first, then to the oldest job. A steady stream of sync calls can therefore keep jobs waiting. `STT_QUEUE_BUFFER` more requests are admitted beside the running ones. Beyond that both routes answer `429` with `Retry-After` at once; `503` means the service is stopping or cannot store the job.
 
 A request keeps its place until its correction ends, but gives the transcription slot back before the LLM call. So the two settings together also bound the parallel LLM calls and the memory: each admitted request can hold up to 32 MiB of audio, and the default of 256 is meant for a personal machine, not for a small server. A value that is not a number stops the service at start.
 
 `/v1/transcribe` passes on the worker's `400` (unusable audio or engine) and `413` (audio too long); any other worker error is a `502`. A failed job keeps the worker's code in the text of `error`.
 
 The service logs one line per transcription with numbers and states: no text, no audio, no keys.
+
+### Jobs that survive a restart
+
+By default jobs live in memory and end with the process. With `STT_STORE=dir` the service keeps them in `STT_DATA_DIR`:
+
+```bash
+STT_STORE=dir STT_DATA_DIR=/abs/path/data make server
+```
+
+- **What is kept.** One file per job (parameters, consumer name, state, and the text when it is done) and one per recording sent as `audio_base64`. `202` is sent after both are on the disk. `/v1/transcribe` is never stored.
+- **After a restart or a crash** waiting and interrupted jobs run again under the same ids. A job gets 3 attempts; if the service or the worker ends during each of them, it fails with `gave up after 3 attempts`.
+- **Worker down.** A stored job whose worker takes no connections is tried again every second for up to 2 minutes, without spending an attempt. If the connection breaks during the work, the attempt counts and the job goes back to the queue. With `STT_STORE=memory` the job fails at once in both cases.
+- **How long.** A recording is deleted as soon as its job is done or failed, a finished job after `STT_JOB_TTL`. Unfinished jobs do not expire. At most 10,000 jobs are kept; the oldest finished ones go first.
+- **Size.** Unfinished recordings take up to 32 MiB × (`STT_QUEUE_WORKERS` + `STT_QUEUE_BUFFER`): about 8 GiB with the defaults. Set `STT_QUEUE_BUFFER` to what the disk can hold.
+- **Privacy.** Recordings and texts are **not encrypted**. The directory has mode 700 and the files 600; the service refuses a directory that others can open. Deleting a file does not wipe it from the disk, and a backup of the directory copies private speech, so leave it out of backups.
+- **One process.** The directory belongs to one running instance on a local disk; a second one refuses to start. Several instances need adapters for shared storage, which do not exist yet.
+
+### Stopping
+
+On `SIGTERM` or `SIGINT` the port stays open while the service finishes its work, for up to `STT_DRAIN_TIMEOUT`:
+
+- new requests get `503` with `Retry-After`; polls, `/healthz` and `/version` are answered;
+- accepted `/v1/transcribe` calls, running jobs and their corrections finish;
+- waiting jobs stay in the directory for the next start; with `STT_STORE=memory` they are finished too, and polls are answered for 2 more seconds, so that clients can fetch the last texts.
+
+When the time runs out, a cut `/v1/transcribe` call gets `503`, a cut stored job goes back to the queue without losing an attempt, and a cut correction leaves the raw `text` with status `failed`. Whatever stops the service must wait longer than this limit before it kills the process: `docker stop` waits 10 seconds unless told otherwise. A supervised worker gets up to 5 seconds more after that.
 
 ### Docker image
 
@@ -159,17 +185,19 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 |---|---|
 | `internal/api` | `net/http` mux with Go 1.22+ method routing; sync handler, submit handler, poll handler, health, and an engines proxy over the worker's `/health`. Job IDs are 96-bit random hex. |
 | `internal/engine` | `Engine` interface (`Name`, `Transcribe(ctx, AudioRef, Options) (Result, error)`); `Result` carries text, model, detected language, audio duration and segments. `Build(spec, workerURL, timeout)` routes `python:<key>` and `mock` to the HTTP worker client, anything else to `CloudEngine` (stub). Swapping HTTP for gRPC later is a new `Engine`, not a caller change. |
-| `internal/queue` | `Queue` interface + `InProc`: a bounded worker pool. The task channel is never closed; shutdown cancels a context, so no `Submit` can pin a lock across a blocking send and the shutdown deadline always wins. `Submit` after shutdown returns `ErrClosed`. |
-| `internal/store` | `Store` interface + `Memory`: RW-mutex map bounded to 10,000 jobs with oldest-first eviction. `Build("sqlite"|"postgres")` returns "not implemented" on purpose. |
+| `internal/job` | The job record: plain data that another process can run again. The API shows only a part of it. |
+| `internal/queue` | `Queue` interface + `InProc`: a bounded queue of job ids with a pool of consumers. The channel is never closed; shutdown cancels a context, so no `Submit` can pin a lock across a blocking send and the shutdown deadline always wins. `Submit` after shutdown returns `ErrClosed`. |
+| `internal/store` | Two ports: `Jobs` (records) and `Audio` (recordings under keys, never paths). Adapters: memory, and a directory (`OpenDir`) that writes a temporary file, syncs and renames it, and holds a lock. Both keep at most 10,000 jobs. `Build("sqlite"|"postgres")` returns "not implemented" on purpose. |
+| `internal/drain` | `Tracker`: the work a clean stop waits for. |
 | `internal/worker` | `Supervisor` starts the Python worker in its own process group, `Stop` sends `SIGTERM` to the group and `SIGKILL` after 5 s; `WaitHealthy` polls `/health` for up to 60 s. |
 | `internal/auth` | `Tokens`: the consumers and the hashes of their tokens; finds the consumer of a request in constant time. |
 | `internal/limit` | `Gate`: transcription slots and admitted places for both routes; sync calls go before jobs. |
 | `internal/correct` | `Corrector`: one LLM call per transcript, a check of the answer, and a failure category that is safe to log. |
 | `internal/buildinfo` | Commit and build time, set by the image build. |
-| `internal/config` | Env-driven config with `Validate()`: the `production` profile refuses to boot on the in-memory store, because it loses jobs on restart and grows without bound. |
+| `internal/config` | Env-driven config with `Validate()`: the `production` profile refuses to boot on the in-memory store, because it loses jobs on restart. |
 | `internal/tgbot` | Telegram bot: long polling, allowlist, job submit and poll over HTTP, reply splitting. Shares no code with the service. |
 | `cmd/tg-bot` | Entry point of the bot: config, signals, exit code. |
-| `cmd/server` | Wiring: config → store → optional supervisor → queue → HTTP server; `SIGINT`/`SIGTERM` drain the server (10 s), shut the queue down, stop the worker. `log/slog` text logs. |
+| `cmd/server` | Wiring: config → store → optional supervisor → port → recovery → queue → HTTP server; `SIGINT`/`SIGTERM` finish the work, close the server, stop the worker. `log/slog` text logs. |
 
 ## Configuration
 
@@ -177,7 +205,10 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 |---|---|---|
 | `STT_ADDR` | `127.0.0.1:8080` | listen address; loopback by default, because requests name local files and the audio is private |
 | `STT_PROFILE` | `local` | `local` or `production`; production requires a durable store |
-| `STT_STORE` | `memory` | `memory` works; `sqlite` / `postgres` are not implemented yet |
+| `STT_STORE` | `memory` | `memory`, or `dir` to keep jobs in `STT_DATA_DIR`; `sqlite` / `postgres` are not implemented yet |
+| `STT_DATA_DIR` | — | directory of `STT_STORE=dir`, required with it; created with mode 700 when it is missing |
+| `STT_JOB_TTL` | `1h` | how long `STT_STORE=dir` keeps a finished job (Go duration) |
+| `STT_DRAIN_TIMEOUT` | `30s` | cap for a clean stop (Go duration) |
 | `STT_DEFAULT_ENGINE` | `python:mock` | `python:<mock|faster_whisper|mlx_whisper|parakeet_mlx>` or a cloud provider name (stub) |
 | `STT_ENGINE_TIMEOUT` | `30m` | cap for one transcription, sync or queued (Go duration) |
 | `STT_QUEUE_WORKERS` | `2` | transcriptions running at once, sync and queued together; match it to what the worker runs in parallel |
@@ -243,13 +274,15 @@ Tests cover the API handlers (health, engines listing and `502` with the worker 
 
 The correction and limit tests run against a fake LLM and a fake worker: every `correction.status` on both routes, the shared limit and the refusal beyond it, worker error codes, and a log without text, audio or key. The access tests cover every `/v1/*` route with right and bad tokens, a refusal that takes no place, the start checks, and a log that names the consumer but holds no token.
 
+The durability tests build the real binary, kill it with `SIGKILL` while jobs run and wait, and start it again; they also cover the clean stop, the attempt limit, the second instance, and that the memory store writes nothing to disk.
+
 ## Roadmap
 
 From [SPEC.md](SPEC.md), in order:
 
 1. Run the eval in py-stt on hand-transcribed EN/RU recordings and pick the default model.
 2. A real cloud engine in Go (Deepgram or AssemblyAI) for the `production` profile, plus API-key auth.
-3. Durable job store (SQLite, then Postgres) so `production` can boot.
+3. Store adapters for several instances: Postgres for jobs, S3 for audio.
 4. macOS voice-input app as the first client of `/v1/transcribe`.
 5. asynq/Redis queue for multi-node; gRPC + streaming for real-time voice.
 

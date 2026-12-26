@@ -1,26 +1,71 @@
-// Package store keeps job state. The in-memory impl is fine for a single node;
-// swap for SQLite/Postgres when you need durability across restarts.
+// Package store keeps jobs and their audio behind two ports. The adapters here are
+// memory and one directory; S3 and Postgres fit the same ports.
+//
+// No error of this package holds a path, a key or stored data, so it is safe to log.
 package store
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/job"
 )
 
-type Store interface {
-	Put(j job.Job)
-	Get(id string) (job.Job, bool)
+// ErrNotFound is returned by Get.
+var ErrNotFound = errors.New("not found")
+
+// maxJobs bounds the records of an adapter; the oldest finished ones go first.
+const maxJobs = 10000
+
+// Jobs keeps job records. A record has one writer at a time.
+type Jobs interface {
+	// Put writes the whole record. A reader sees the old one or the new one.
+	Put(ctx context.Context, j job.Job) error
+	Get(ctx context.Context, id string) (job.Job, error)
+	// Delete removes a record; a missing one is not an error.
+	Delete(ctx context.Context, id string) error
+	// Unfinished lists the queued and running jobs, the oldest first.
+	Unfinished(ctx context.Context) ([]job.Job, error)
+	// DeleteFinished removes the jobs that finished before a moment and returns their ids.
+	DeleteFinished(ctx context.Context, before time.Time) ([]string, error)
 }
 
-// Build selects a store backend; sqlite/postgres are stubs until their adapters land.
-func Build(kind string) (Store, error) {
+// Audio keeps recordings under keys. The data is opaque; it is a string because it is
+// immutable and arrives as one, so no adapter has to copy it.
+type Audio interface {
+	Put(ctx context.Context, key, data string) error
+	Get(ctx context.Context, key string) (string, error)
+	// Delete removes a recording; a missing one is not an error.
+	Delete(ctx context.Context, key string) error
+	Keys(ctx context.Context) ([]string, error)
+}
+
+// Backend is a matching pair of adapters.
+type Backend struct {
+	Jobs  Jobs
+	Audio Audio
+	close func() error
+}
+
+// Close gives up what the backend holds. Nothing may use the ports after it.
+func (b *Backend) Close() error {
+	if b.close == nil {
+		return nil
+	}
+	return b.close()
+}
+
+// Build selects a backend that needs no settings; the directory has OpenDir.
+// sqlite/postgres are stubs until their adapters land.
+func Build(kind string) (*Backend, error) {
 	switch kind {
 	case "", "memory":
-		return NewMemory(), nil
+		return &Backend{Jobs: NewMemory(), Audio: NewMemoryAudio()}, nil
 	case "sqlite", "postgres":
 		return nil, fmt.Errorf("store %q is not implemented yet", kind)
 	default:
-		return nil, fmt.Errorf("unknown store %q (use memory|sqlite|postgres)", kind)
+		return nil, fmt.Errorf("unknown store %q (use memory|dir)", kind)
 	}
 }

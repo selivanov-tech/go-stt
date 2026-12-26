@@ -75,9 +75,13 @@ func post(t *testing.T, url, body string) (int, http.Header, map[string]any) {
 	return resp.StatusCode, resp.Header, out
 }
 
+// patience is how long a test waits for an event. It only bounds a hang, so it is far
+// above what a slow machine needs.
+const patience = time.Minute
+
 func waitJob(t *testing.T, base string, id any) map[string]any {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 		resp, err := http.Get(base + "/v1/jobs/" + id.(string))
 		if err != nil {
 			t.Fatal(err)
@@ -89,7 +93,7 @@ func waitJob(t *testing.T, base string, id any) map[string]any {
 			return out
 		}
 	}
-	t.Fatal("the job did not finish in 5s")
+	t.Fatalf("the job did not finish in %v", patience)
 	return nil
 }
 

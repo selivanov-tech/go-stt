@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -35,7 +36,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	st, err := store.Build(cfg.Store)
+	st, err := openStore(cfg)
 	if err != nil {
 		slog.Error("store init failed", "err", err)
 		os.Exit(1)
@@ -53,11 +54,26 @@ func main() {
 		}
 	}
 
+	// Before the first job starts: a port that is taken must not cost the jobs an attempt.
+	listener, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		slog.Error("listen failed", "err", err)
+		os.Exit(1)
+	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
 	// Every admitted job gets a goroutine; the limit on transcriptions is in the API.
 	q := queue.NewInProc(cfg.MaxInFlight(), cfg.MaxInFlight())
-	srv := api.NewServer(cfg, q, st)
+	srv := api.NewServer(cfg, q, st.Jobs, api.WithAudio(st.Audio))
+	if cfg.Durable() {
+		if err := srv.Recover(context.Background()); err != nil {
+			slog.Error("job recovery failed", "err", err)
+			os.Exit(1)
+		}
+	}
 
-	httpServer := &http.Server{Addr: cfg.Addr, Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
+	httpServer := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 
 	go func() {
 		slog.Info("go-stt listening",
@@ -70,23 +86,33 @@ func main() {
 			"waiting_limit", cfg.QueueBuffer,
 			"correction", cfg.CorrectAPIKey != "",
 			"consumers", cfg.Tokens.Len(),
+			"durable_jobs", cfg.Durable(),
 		)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("listen failed", "err", err)
 			os.Exit(1)
 		}
 	}()
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	slog.Info("shutting down")
+	slog.Info("shutting down", "limit", cfg.DrainTimeout)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancel()
-	_ = httpServer.Shutdown(ctx)
-	_ = q.Shutdown(ctx)
+	srv.Drain(ctx) // the port stays open for polls and refusals until the work is done
+	if httpServer.Shutdown(ctx) != nil {
+		_ = httpServer.Close()
+	}
+	_ = st.Close()
 	if sup != nil {
 		sup.Stop()
 	}
+	slog.Info("stopped")
+}
+
+func openStore(cfg config.Config) (*store.Backend, error) {
+	if cfg.Durable() {
+		return store.OpenDir(cfg.DataDir)
+	}
+	return store.Build(cfg.Store)
 }

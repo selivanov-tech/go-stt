@@ -136,3 +136,14 @@ func TestSlotsSurviveCancellationRaces(t *testing.T) {
 		t.Fatalf("after all: slots %d, places %d, waiting %d", g.slots, g.places, waiters(g))
 	}
 }
+
+func TestReserveGoesBeyondTheBound(t *testing.T) {
+	g := New(1, 0)
+	first, second := g.Reserve(Low), g.Reserve(Low)
+	first.Leave()
+	if _, err := g.Enter(High); !errors.Is(err, ErrFull) {
+		t.Fatalf("Enter beside a reserved place = %v, want ErrFull", err)
+	}
+	second.Leave()
+	enter(t, g, High)
+}

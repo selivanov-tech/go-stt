@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"testing"
 
 	"github.com/selivanov-tech/go-stt/internal/job"
@@ -20,22 +21,23 @@ func TestBuild(t *testing.T) {
 }
 
 func TestMemoryEviction(t *testing.T) {
+	ctx := context.Background()
 	m := NewMemoryWithCap(2)
-	m.Put(job.Job{ID: "a"})
-	m.Put(job.Job{ID: "b"})
-	m.Put(job.Job{ID: "c"}) // over cap → evicts oldest ("a")
+	_ = m.Put(ctx, job.Job{ID: "a"})
+	_ = m.Put(ctx, job.Job{ID: "b"})
+	_ = m.Put(ctx, job.Job{ID: "c"}) // over cap → evicts oldest ("a")
 
-	if _, ok := m.Get("a"); ok {
+	if _, err := m.Get(ctx, "a"); err == nil {
 		t.Fatal("oldest job 'a' should have been evicted")
 	}
 	for _, id := range []string{"b", "c"} {
-		if _, ok := m.Get(id); !ok {
+		if _, err := m.Get(ctx, id); err != nil {
 			t.Fatalf("job %q should still be present", id)
 		}
 	}
 
-	m.Put(job.Job{ID: "b", Status: job.StatusDone}) // update, not a new entry
-	if _, ok := m.Get("c"); !ok {
+	_ = m.Put(ctx, job.Job{ID: "b", Status: job.StatusDone}) // update, not a new entry
+	if _, err := m.Get(ctx, "c"); err != nil {
 		t.Fatal("updating 'b' should not evict 'c'")
 	}
 }

@@ -1,12 +1,15 @@
-// Package queue is a job queue behind an interface, so the in-process pool can
-// be swapped for a Redis-backed queue (asynq) later without changing callers.
+// Package queue is a queue of job ids behind an interface, so the in-process one can be
+// swapped for an external queue later. The job itself is in the store.
 package queue
 
 import "context"
 
-type Task func(ctx context.Context)
+// Handler works on one job. A stopping queue ends ctx.
+type Handler func(ctx context.Context, id string)
 
 type Queue interface {
-	Submit(t Task) error
+	Submit(id string) error
+	// Consume starts to pass ids to h, several at once. Call it one time.
+	Consume(h Handler)
 	Shutdown(ctx context.Context) error
 }

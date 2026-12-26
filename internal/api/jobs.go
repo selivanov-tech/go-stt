@@ -1,0 +1,285 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/selivanov-tech/go-stt/internal/correct"
+	"github.com/selivanov-tech/go-stt/internal/engine"
+	"github.com/selivanov-tech/go-stt/internal/job"
+	"github.com/selivanov-tech/go-stt/internal/limit"
+	"github.com/selivanov-tech/go-stt/internal/store"
+)
+
+// maxAttempts bounds the starts of one stored job: a recording that kills the worker or
+// the service must not do it forever.
+const maxAttempts = 3
+
+const storageAttempts = 3
+
+// Variables, so tests can shorten them.
+var (
+	workerPatience    = 2 * time.Minute // how long a stored job waits for a worker that is down
+	workerRetryPause  = time.Second
+	storageRetryPause = time.Second
+)
+
+// jobView is a job as the API shows it. The record holds more: the consumer, the
+// attempts and where the audio is stay inside.
+type jobView struct {
+	ID               string           `json:"job_id"`
+	Status           job.Status       `json:"status"`
+	Engine           string           `json:"engine,omitempty"`
+	Model            string           `json:"model,omitempty"`
+	Text             string           `json:"text,omitempty"`
+	CorrectedText    string           `json:"corrected_text,omitempty"`
+	Correction       *correct.Info    `json:"correction,omitempty"`
+	Error            string           `json:"error,omitempty"`
+	LatencyMS        int64            `json:"latency_ms,omitempty"`
+	DetectedLanguage string           `json:"detected_language,omitempty"`
+	AudioDurationS   float64          `json:"audio_duration_s,omitempty"`
+	Segments         []engine.Segment `json:"segments,omitempty"`
+}
+
+func viewOf(j job.Job) jobView {
+	v := jobView{ID: j.ID, Status: j.Status, Engine: j.Params.Engine, Error: j.Error}
+	if r := j.Result; r != nil {
+		v.Engine, v.Model, v.Text = r.Engine, r.Model, r.Text
+		v.CorrectedText, v.Correction = r.CorrectedText, r.Correction
+		v.LatencyMS, v.DetectedLanguage = r.LatencyMS, r.DetectedLanguage
+		v.AudioDurationS, v.Segments = r.AudioDurationS, r.Segments
+	}
+	return v
+}
+
+func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
+	j, err := s.jobs.Get(r.Context(), r.PathValue("id"))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "job not found")
+	case err != nil:
+		slog.Error("job not read", "err", err)
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		writeError(w, http.StatusServiceUnavailable, "the job cannot be read now, try again later")
+	default:
+		writeJSON(w, http.StatusOK, viewOf(j))
+	}
+}
+
+func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	req, ticket, ok := s.admit(w, r, limit.Low)
+	if !ok {
+		return
+	}
+	defer s.work.Leave()
+	j := job.Job{
+		ID:        newID(),
+		Status:    job.StatusQueued,
+		Params:    s.params(req),
+		Consumer:  consumerOf(r),
+		Audio:     job.Audio{URL: req.AudioURL, Path: req.AudioPath},
+		CreatedAt: time.Now(),
+	}
+	if req.AudioBase64 != "" {
+		j.Audio.Key = j.ID
+	}
+	// A client that leaves now must not stop the job halfway into the store.
+	if err := s.accept(context.WithoutCancel(r.Context()), j, req.AudioBase64, ticket); err != nil {
+		ticket.Leave()
+		slog.Error("job not accepted", append(origin("job", j.Consumer), "err", err)...)
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		writeError(w, http.StatusServiceUnavailable, "queue unavailable, try again later")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": j.ID, "status": job.StatusQueued})
+}
+
+// accept stores the audio, then the job, then queues it. After an error nothing of the
+// job is left; after nil the ticket belongs to the job.
+func (s *Server) accept(ctx context.Context, j job.Job, audio string, ticket *limit.Ticket) error {
+	undo := func() {
+		_ = s.jobs.Delete(ctx, j.ID)
+		s.deleteAudio(ctx, j.Audio.Key)
+	}
+	if j.Audio.Key != "" {
+		if err := s.audio.Put(ctx, j.Audio.Key, audio); err != nil {
+			undo()
+			return err
+		}
+	}
+	if err := s.jobs.Put(ctx, j); err != nil {
+		undo()
+		return err
+	}
+	s.tickets.Store(j.ID, ticket)
+	if !s.cfg.Durable() {
+		s.work.Add() // a clean stop waits for this job, because it cannot outlive the process
+	}
+	if err := s.queue.Submit(j.ID); err != nil {
+		s.tickets.Delete(j.ID)
+		if !s.cfg.Durable() {
+			s.work.Leave()
+		}
+		undo()
+		return err
+	}
+	return nil
+}
+
+// runJob handles one id of the queue.
+func (s *Server) runJob(ctx context.Context, id string) {
+	ticket := s.ticketOf(id)
+	defer ticket.Leave()
+	if !s.cfg.Durable() {
+		defer s.work.Leave()
+	}
+	var j job.Job
+	err := retryStorage(ctx, func() (err error) {
+		j, err = s.jobs.Get(ctx, id)
+		return err
+	})
+	if err != nil {
+		slog.Error("job not read", "err", err)
+		return
+	}
+	for j.Unfinished() && s.attempt(ctx, ticket, &j) {
+	}
+}
+
+func (s *Server) ticketOf(id string) *limit.Ticket {
+	if t, ok := s.tickets.LoadAndDelete(id); ok {
+		return t.(*limit.Ticket)
+	}
+	return s.gate.Reserve(limit.Low)
+}
+
+// attempt waits for a slot and runs the job once. It returns true when the job should
+// go to the end of the line and be tried again.
+func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) (again bool) {
+	from := origin("job", j.Consumer)
+	durable := s.cfg.Durable()
+	var patience time.Duration
+	waitCtx := ctx
+	if durable {
+		patience = workerPatience
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(s.work.Stopping(), cancel)()
+	}
+	waited, err := waitForSlot(waitCtx, ticket)
+	if durable {
+		// During a clean stop a stored job stays queued for the next start.
+		if err != nil || !s.work.Enter() {
+			return false
+		}
+		defer s.work.Leave()
+	}
+	if err != nil {
+		logFailure(from, err)
+		s.finish(ctx, j, nil, err.Error())
+		return false
+	}
+
+	j.Status, j.StartedAt = job.StatusRunning, time.Now()
+	j.Attempts++
+	// Stored before the call: the count must survive whatever the recording does.
+	if !s.save(ctx, *j) {
+		return false
+	}
+	attrs := append(from, waited...)
+	if j.Attempts > 1 {
+		attrs = append(attrs, "attempt", j.Attempts)
+	}
+	audio, err := s.audioOf(ctx, j.Audio)
+	if err != nil {
+		slog.Error("job audio not read", append(from, "err", err)...)
+		s.finish(ctx, j, nil, "the stored audio cannot be read")
+		return false
+	}
+	out, err := s.transcribe(ctx, ticket, attrs, audio, j.Params, patience)
+	switch {
+	case err == nil:
+		s.finish(ctx, j, &out, "")
+	case durable && errors.Is(err, context.Canceled):
+		// A clean stop ran out of time. That is not the fault of the recording.
+		j.Status, j.StartedAt = job.StatusQueued, time.Time{}
+		j.Attempts--
+		s.save(ctx, *j)
+	case durable && engine.Lost(err) && j.Attempts < maxAttempts:
+		j.Status = job.StatusQueued
+		return s.save(ctx, *j)
+	case durable && engine.Lost(err):
+		s.finish(ctx, j, nil, fmt.Sprintf("gave up after %d attempts: %v", j.Attempts, err))
+	default:
+		s.finish(ctx, j, nil, err.Error())
+	}
+	return false
+}
+
+func (s *Server) audioOf(ctx context.Context, a job.Audio) (engine.AudioRef, error) {
+	ref := engine.AudioRef{URL: a.URL, Path: a.Path}
+	if a.Key == "" {
+		return ref, nil
+	}
+	err := retryStorage(ctx, func() (err error) {
+		ref.Base64, err = s.audio.Get(ctx, a.Key)
+		return err
+	})
+	return ref, err
+}
+
+// finish stores the outcome and then deletes the audio, in this order: a job without an
+// outcome still needs it. out is nil for a failed job.
+func (s *Server) finish(ctx context.Context, j *job.Job, out *job.Result, problem string) {
+	j.Status = job.StatusDone
+	if out == nil {
+		j.Status = job.StatusFailed
+	}
+	j.Result, j.Error, j.FinishedAt = out, clip(problem), time.Now()
+	key := j.Audio.Key
+	j.Audio = job.Audio{Key: key} // a URL can carry a signature
+	if !s.save(ctx, *j) {
+		return
+	}
+	s.lastJob.Store(time.Now().UnixNano())
+	s.deleteAudio(ctx, key)
+}
+
+// save stores the state of a job. When that fails, the store keeps the state before it,
+// and the next start goes on from there.
+func (s *Server) save(ctx context.Context, j job.Job) bool {
+	err := retryStorage(ctx, func() error { return s.jobs.Put(context.WithoutCancel(ctx), j) })
+	if err != nil {
+		slog.Error("job not stored", append(origin("job", j.Consumer), "state", j.Status, "err", err)...)
+	}
+	return err == nil
+}
+
+// deleteAudio leaves a failure to the next start, which removes audio without a job.
+func (s *Server) deleteAudio(ctx context.Context, key string) {
+	if key == "" {
+		return
+	}
+	if err := s.audio.Delete(context.WithoutCancel(ctx), key); err != nil {
+		slog.Error("audio not deleted", "err", err)
+	}
+}
+
+func retryStorage(ctx context.Context, do func() error) error {
+	for i := 1; ; i++ {
+		err := do()
+		if err == nil || errors.Is(err, store.ErrNotFound) || i == storageAttempts {
+			return err
+		}
+		select {
+		case <-time.After(storageRetryPause):
+		case <-ctx.Done():
+			return err
+		}
+	}
+}
