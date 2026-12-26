@@ -82,6 +82,7 @@ func TestBusyWorkersDoNotHoldBackOtherAnswers(t *testing.T) {
 	r.tg.push(friend2, voice())
 	r.start()
 	r.waitJobs(2) // both workers are busy
+	r.waitFor("the status message", func() bool { return len(r.tg.visible(friend)) > 0 })
 	if got := r.tg.visible(friend); !slices.Equal(got, []string{textStatus}) {
 		t.Fatalf("a recording that starts at once shows %q", got)
 	}

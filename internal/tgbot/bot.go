@@ -292,10 +292,9 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 
 // refuse tells a stranger the number of the chat.
 func (b *Bot) refuse(ctx context.Context, t *task, now time.Time) {
-	sent := false
-	defer func() { b.refusals.end(t.m.Chat.ID, now, sent) }()
 	_, err := b.send(ctx, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
-	sent = err == nil
+	sent := err == nil
+	b.refusals.end(t.m.Chat.ID, now, sent) // before finish: the next message may come right after
 	b.log.Info("chat refused", "reply_sent", sent)
 	if sent || ctx.Err() == nil {
 		b.window.finish(t.update)
