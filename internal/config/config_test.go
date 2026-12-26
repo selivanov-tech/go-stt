@@ -202,3 +202,47 @@ func TestStartErrorsDoNotRepeatValues(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDurableJobs(t *testing.T) {
+	cases := []struct {
+		name, store, dir, ttl, drain string
+		wantTTL, wantDrain           time.Duration
+		wantErr                      bool
+	}{
+		{"defaults", "", "", "", "", time.Hour, 30 * time.Second, false},
+		{"dir", "dir", "/data", "10m", "2m", 10 * time.Minute, 2 * time.Minute, false},
+		{"dir without a directory", "dir", "", "", "", 0, 0, true},
+		{"ttl without a unit", "dir", "/data", "60", "", 0, 0, true},
+		{"zero ttl", "dir", "/data", "0s", "", 0, 0, true},
+		{"negative drain", "", "", "", "-1s", 0, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range map[string]string{"STORE": tc.store, "DATA_DIR": tc.dir, "JOB_TTL": tc.ttl, "DRAIN_TIMEOUT": tc.drain} {
+				t.Setenv("STT_"+key, value)
+			}
+			c := Load()
+			err := c.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() = %v, want an error: %v", err, tc.wantErr)
+			}
+			if err == nil && (c.JobTTL != tc.wantTTL || c.DrainTimeout != tc.wantDrain || c.Durable() != (tc.store == "dir")) {
+				t.Fatalf("ttl %v, drain %v, durable %v", c.JobTTL, c.DrainTimeout, c.Durable())
+			}
+		})
+	}
+	c := Config{Addr: "127.0.0.1:8080", Profile: ProfileProduction, Store: "dir", DataDir: "/data"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("production with dir: %v", err)
+	}
+}
+
+func TestStartErrorsDoNotRepeatDurations(t *testing.T) {
+	secret := strings.Repeat("a1", 32)
+	for _, key := range []string{"STT_JOB_TTL", "STT_DRAIN_TIMEOUT"} {
+		t.Setenv(key, secret)
+		if err := Load().Validate(); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("%s: %v; want an error without the value", key, err)
+		}
+	}
+}

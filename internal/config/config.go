@@ -27,11 +27,20 @@ const DefaultEngineTimeout = 30 * time.Minute
 // DefaultCorrectTimeout covers one LLM call; a long transcript takes the model a while.
 const DefaultCorrectTimeout = 60 * time.Second
 
+const (
+	DefaultJobTTL       = time.Hour
+	DefaultDrainTimeout = 30 * time.Second
+)
+
+// StoreDir is the STT_STORE value that keeps jobs and audio in DataDir.
+const StoreDir = "dir"
+
 type Config struct {
 	Addr            string  // HTTP listen address
 	Profile         Profile // local | production
 	DefaultEngine   string  // engine spec used when a request omits one
-	Store           string  // job store: memory | sqlite | postgres
+	Store           string  // job store: memory | dir (sqlite and postgres are stubs)
+	DataDir         string  // where the dir store keeps jobs and audio
 	WorkerURL       string  // Python model-worker base URL (local profile)
 	WorkerCmd       string  // optional command to autostart the worker
 	WorkerDir       string  // working dir for the worker command
@@ -39,6 +48,8 @@ type Config struct {
 	QueueWorkers    int           // transcriptions running at once, sync and queued together
 	QueueBuffer     int           // requests admitted beside the running ones; more are refused
 	EngineTimeout   time.Duration // cap for one transcription, sync or queued
+	JobTTL          time.Duration // how long the dir store keeps a finished job
+	DrainTimeout    time.Duration // cap for a clean stop
 
 	CorrectAPIKey    string        // LLM key; empty means correction is unavailable. Never log it.
 	CorrectModel     string        // chat model that corrects transcripts
@@ -54,12 +65,15 @@ type Config struct {
 func Load() Config {
 	workers, workersErr := intSetting("STT_QUEUE_WORKERS", 2, 1)
 	buffer, bufferErr := intSetting("STT_QUEUE_BUFFER", 256, 0)
+	jobTTL, jobTTLErr := durationSetting("STT_JOB_TTL", DefaultJobTTL)
+	drain, drainErr := durationSetting("STT_DRAIN_TIMEOUT", DefaultDrainTimeout)
 	tokens, tokensErr := loadTokens()
 	return Config{
 		Addr:            getenv("STT_ADDR", "127.0.0.1:8080"),
 		Profile:         Profile(getenv("STT_PROFILE", "local")),
 		DefaultEngine:   getenv("STT_DEFAULT_ENGINE", "python:mock"),
 		Store:           getenv("STT_STORE", "memory"),
+		DataDir:         os.Getenv("STT_DATA_DIR"),
 		WorkerURL:       getenv("STT_WORKER_URL", "http://127.0.0.1:8090"),
 		WorkerCmd:       getenv("STT_WORKER_CMD", ""),
 		WorkerDir:       getenv("STT_WORKER_DIR", "../py-stt"),
@@ -67,6 +81,8 @@ func Load() Config {
 		QueueWorkers:    workers,
 		QueueBuffer:     buffer,
 		EngineTimeout:   durationDefault(getenv("STT_ENGINE_TIMEOUT", ""), DefaultEngineTimeout),
+		JobTTL:          jobTTL,
+		DrainTimeout:    drain,
 
 		CorrectAPIKey:    strings.TrimSpace(os.Getenv("STT_CORRECT_API_KEY")),
 		CorrectModel:     getenv("STT_CORRECT_MODEL", "deepseek/deepseek-v4.1-flash-1214"),
@@ -75,12 +91,15 @@ func Load() Config {
 		CorrectProviders: splitList(os.Getenv("STT_CORRECT_PROVIDERS")),
 
 		Tokens:  tokens,
-		loadErr: errors.Join(workersErr, bufferErr, tokensErr),
+		loadErr: errors.Join(workersErr, bufferErr, jobTTLErr, drainErr, tokensErr),
 	}
 }
 
 // MaxInFlight is how many requests exist at once: running, waiting and being corrected.
 func (c Config) MaxInFlight() int { return c.QueueWorkers + c.QueueBuffer }
+
+// Durable says whether jobs survive a restart.
+func (c Config) Durable() bool { return c.Store == StoreDir }
 
 // Validate reports config that would be unsafe to run. Call it before start. Its errors
 // name the variable, not the value: a secret can land in the wrong one.
@@ -103,10 +122,13 @@ func (c Config) Validate() error {
 	default:
 		return errors.New("STT_PROFILE must be local or production")
 	}
-	durable := c.Store == "sqlite" || c.Store == "postgres"
+	if c.Store == StoreDir && c.DataDir == "" {
+		return errors.New("STT_STORE=dir needs STT_DATA_DIR")
+	}
+	durable := c.Durable() || c.Store == "sqlite" || c.Store == "postgres"
 	if c.requiresDurableStore() && !durable {
 		return fmt.Errorf(
-			"profile %q needs a durable job store: set STT_STORE=sqlite|postgres "+
+			"profile %q needs a durable job store: set STT_STORE=dir "+
 				"(the in-memory store loses jobs on restart and grows without bound)",
 			c.Profile,
 		)
@@ -182,6 +204,19 @@ func intSetting(key string, def, minimum int) (int, error) {
 		return def, fmt.Errorf("%s must be a whole number, %d or more", key, minimum)
 	}
 	return n, nil
+}
+
+// durationSetting refuses a value it cannot use, as intSetting does.
+func durationSetting(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return def, fmt.Errorf("%s must be a positive duration, like 90s or 1h", key)
+	}
+	return d, nil
 }
 
 func splitList(s string) []string {

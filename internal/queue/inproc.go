@@ -9,14 +9,15 @@ import (
 // ErrClosed is returned by Submit after the queue has shut down.
 var ErrClosed = errors.New("queue is shut down")
 
-// InProc is a bounded in-process worker pool. The tasks channel is never closed;
+// InProc is a bounded in-process worker pool. The ids channel is never closed;
 // shutdown is signalled by cancelling ctx. That way no Submit pins a lock across
 // a blocking send, so Shutdown's deadline always wins.
 type InProc struct {
-	tasks  chan Task
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	workers int
+	ids     chan string
+	wg      sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 func NewInProc(workers, buffer int) *InProc {
@@ -24,36 +25,37 @@ func NewInProc(workers, buffer int) *InProc {
 		workers = 1
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	q := &InProc{
-		tasks:  make(chan Task, buffer),
-		ctx:    ctx,
-		cancel: cancel,
+	return &InProc{
+		workers: workers,
+		ids:     make(chan string, buffer),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
-	for i := 0; i < workers; i++ {
-		q.wg.Add(1)
-		go q.worker()
-	}
-	return q
 }
 
-func (q *InProc) worker() {
-	defer q.wg.Done()
+func (q *InProc) Consume(h Handler) {
+	for range q.workers {
+		q.wg.Go(func() { q.worker(h) })
+	}
+}
+
+func (q *InProc) worker(h Handler) {
 	for {
 		select {
-		case t := <-q.tasks:
-			t(q.ctx)
+		case id := <-q.ids:
+			h(q.ctx, id)
 		case <-q.ctx.Done():
 			return
 		}
 	}
 }
 
-func (q *InProc) Submit(t Task) error {
+func (q *InProc) Submit(id string) error {
 	if q.ctx.Err() != nil {
 		return ErrClosed
 	}
 	select {
-	case q.tasks <- t:
+	case q.ids <- id:
 		return nil
 	case <-q.ctx.Done():
 		return ErrClosed

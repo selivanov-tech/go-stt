@@ -14,12 +14,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/selivanov-tech/go-stt/internal/buildinfo"
 	"github.com/selivanov-tech/go-stt/internal/config"
 	"github.com/selivanov-tech/go-stt/internal/correct"
+	"github.com/selivanov-tech/go-stt/internal/drain"
 	"github.com/selivanov-tech/go-stt/internal/engine"
 	"github.com/selivanov-tech/go-stt/internal/job"
 	"github.com/selivanov-tech/go-stt/internal/limit"
@@ -32,6 +35,7 @@ const (
 	maxFieldBytes     = 1 << 10  // engine, model and language
 	maxErrorBytes     = 2 << 10
 	retryAfterSeconds = "30"
+	stoppingMessage   = "the service is stopping, try again later"
 )
 
 // A client that stops sending or stops reading is cut off after this long. Variables,
@@ -44,25 +48,46 @@ var (
 type Server struct {
 	cfg       config.Config
 	queue     queue.Queue
-	store     store.Store
+	jobs      store.Jobs
+	audio     store.Audio
 	gate      *limit.Gate
 	corrector *correct.Corrector
+
+	tickets sync.Map       // job id → *limit.Ticket of a job that waits in the queue
+	work    *drain.Tracker // what a clean stop waits for
+	cut     context.Context
+	cutOff  context.CancelFunc // ends the sync requests when a clean stop runs out of time
+
+	lastJob atomic.Int64 // when the last job finished, in Unix nanoseconds
 }
 
-// NewServer applies the limits of cfg to both routes. q must run a submitted task
-// without waiting for others (cfg.MaxInFlight workers), or a job waits twice.
-func NewServer(cfg config.Config, q queue.Queue, st store.Store) *Server {
+// Option changes a part of NewServer.
+type Option func(*Server)
+
+// WithAudio sets where the audio of jobs is kept. Without it that is memory. Durable
+// jobs need durable audio.
+func WithAudio(a store.Audio) Option { return func(s *Server) { s.audio = a } }
+
+// NewServer applies the limits of cfg to both routes and starts to consume q. q must
+// run a submitted job without waiting for others (cfg.MaxInFlight workers), or a job
+// waits twice.
+func NewServer(cfg config.Config, q queue.Queue, jobs store.Jobs, opts ...Option) *Server {
 	if cfg.EngineTimeout <= 0 {
 		cfg.EngineTimeout = config.DefaultEngineTimeout
 	}
 	if cfg.CorrectTimeout <= 0 {
 		cfg.CorrectTimeout = config.DefaultCorrectTimeout
 	}
-	return &Server{
+	if cfg.JobTTL <= 0 {
+		cfg.JobTTL = config.DefaultJobTTL
+	}
+	s := &Server{
 		cfg:   cfg,
 		queue: q,
-		store: st,
+		jobs:  jobs,
+		audio: store.NewMemoryAudio(),
 		gate:  limit.New(cfg.QueueWorkers, cfg.QueueBuffer),
+		work:  drain.New(),
 		corrector: correct.New(correct.Config{
 			APIKey:    cfg.CorrectAPIKey,
 			Model:     cfg.CorrectModel,
@@ -71,6 +96,12 @@ func NewServer(cfg config.Config, q queue.Queue, st store.Store) *Server {
 			Providers: cfg.CorrectProviders,
 		}),
 	}
+	s.cut, s.cutOff = context.WithCancel(context.Background())
+	for _, opt := range opts {
+		opt(s)
+	}
+	q.Consume(s.runJob)
+	return s
 }
 
 func (s *Server) Routes() http.Handler {
@@ -102,10 +133,6 @@ func (r transcribeRequest) audio() engine.AudioRef {
 	return engine.AudioRef{URL: r.AudioURL, Path: r.AudioPath, Base64: r.AudioBase64}
 }
 
-func (r transcribeRequest) opts() engine.Options {
-	return engine.Options{Language: r.Language, Model: r.Model}
-}
-
 func (r transcribeRequest) hasAudio() bool {
 	return r.AudioURL != "" || r.AudioPath != "" || r.AudioBase64 != ""
 }
@@ -133,10 +160,17 @@ func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
 }
 
 func (s *Server) engineFor(spec string) engine.Engine {
+	return engine.Build(spec, s.cfg.WorkerURL, s.cfg.EngineTimeout)
+}
+
+// params resolves the default engine now, so a stored job does not change its engine
+// when the setting does.
+func (s *Server) params(r transcribeRequest) job.Params {
+	spec := r.Engine
 	if spec == "" {
 		spec = s.cfg.DefaultEngine
 	}
-	return engine.Build(spec, s.cfg.WorkerURL, s.cfg.EngineTimeout)
+	return job.Params{Engine: s.engineFor(spec).Name(), Model: r.Model, Language: r.Language, Correct: r.Correct}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -194,14 +228,30 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer s.work.Leave() // after the answer: a clean stop waits for it
 	defer ticket.Leave()
-	out, err := s.transcribe(r.Context(), ticket, origin(r, "sync"), req, func() {})
-	ticket.Leave() // before the answer: a client that does not read it must not hold the place
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(s.cut, cancel)()
+
+	from := origin("sync", consumerOf(r))
+	waited, err := waitForSlot(ctx, ticket)
+	var out job.Result
 	if err != nil {
-		writeError(w, syncErrorCode(err), err.Error())
-		return
+		logFailure(from, err)
+	} else {
+		out, err = s.transcribe(ctx, ticket, append(from, waited...), req.audio(), s.params(req), 0)
 	}
-	writeJSON(w, http.StatusOK, out)
+	ticket.Leave() // before the answer: a client that does not read it must not hold the place
+	switch {
+	case err != nil && s.cut.Err() != nil:
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		writeError(w, http.StatusServiceUnavailable, stoppingMessage)
+	case err != nil:
+		writeError(w, syncErrorCode(err), err.Error())
+	default:
+		writeJSON(w, http.StatusOK, out)
+	}
 }
 
 // syncErrorCode passes on the worker's verdict about the audio itself (unreadable,
@@ -214,50 +264,22 @@ func syncErrorCode(err error) int {
 	return http.StatusBadGateway
 }
 
-func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	req, ticket, ok := s.admit(w, r, limit.Low)
-	if !ok {
-		return
-	}
-	id := newID()
-	from := origin(r, "job") // the job outlives the request
-	engName := s.engineFor(req.Engine).Name()
-	s.store.Put(job.Job{ID: id, Status: job.StatusQueued, Engine: engName})
-
-	err := s.queue.Submit(func(ctx context.Context) {
-		defer ticket.Leave()
-		out, err := s.transcribe(ctx, ticket, from, req, func() {
-			s.store.Put(job.Job{ID: id, Status: job.StatusRunning, Engine: engName})
-		})
-		if err != nil {
-			s.store.Put(job.Job{ID: id, Status: job.StatusFailed, Engine: engName, Error: clip(err.Error())})
-			return
-		}
-		s.store.Put(job.Job{
-			ID:               id,
-			Status:           job.StatusDone,
-			Engine:           out.Engine,
-			Model:            out.Model,
-			Text:             out.Text,
-			CorrectedText:    out.CorrectedText,
-			Correction:       out.Correction,
-			LatencyMS:        out.LatencyMS,
-			DetectedLanguage: out.DetectedLanguage,
-			AudioDurationS:   out.AudioDurationS,
-			Segments:         out.Segments,
-		})
-	})
-	if err != nil {
-		ticket.Leave()
-		writeError(w, http.StatusServiceUnavailable, "queue unavailable: "+err.Error())
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": id, "status": job.StatusQueued})
-}
-
 // admit takes a place for the request and reads its body. With no place free it
-// answers 429 at once and keeps nothing of the body in memory.
-func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority) (transcribeRequest, *limit.Ticket, bool) {
+// answers 429 at once and keeps nothing of the body in memory; during a clean stop it
+// answers 503. After ok the caller must call ticket.Leave and s.work.Leave.
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority) (_ transcribeRequest, _ *limit.Ticket, ok bool) {
+	if !s.work.Enter() {
+		slog.Warn("request refused", append(origin(routeOf(p), consumerOf(r)), "reason", "stopping")...)
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		refuseEarly(w, r, http.StatusServiceUnavailable, stoppingMessage)
+		return transcribeRequest{}, nil, false
+	}
+	defer func() {
+		if !ok {
+			s.work.Leave()
+		}
+	}()
+
 	// A stalled upload must not hold its place for long. net/http lifts the deadline at
 	// the end of the body; for a body that never ends it must stay, because net/http
 	// reads the rest once more before it sends the answer.
@@ -266,7 +288,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority)
 
 	ticket, err := s.gate.Enter(p)
 	if err != nil {
-		slog.Warn("request refused", append(origin(r, routeOf(p)), "reason", "queue_full")...)
+		slog.Warn("request refused", append(origin(routeOf(p), consumerOf(r)), "reason", "queue_full")...)
 		// Read the body to its end: a client still sending it could see a broken
 		// connection instead of the answer.
 		_, _ = io.Copy(io.Discard, body)
@@ -283,39 +305,36 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority)
 	return req, ticket, true
 }
 
-// transcription is the answer of both routes. Result.Text stays the raw text.
-type transcription struct {
-	engine.Result
-	CorrectedText string        `json:"corrected_text,omitempty"`
-	Correction    *correct.Info `json:"correction,omitempty"`
-}
-
-// transcribe waits for a slot, runs the engine, frees the slot and corrects the text
-// if asked. It writes one log line that starts with from (see origin): numbers and states only, never text, audio or
-// anything the client or an upstream service wrote.
-func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, from []any, req transcribeRequest, started func()) (transcription, error) {
+// waitForSlot returns the first attributes of the log line.
+func waitForSlot(ctx context.Context, ticket *limit.Ticket) ([]any, error) {
 	arrived := time.Now()
 	if err := ticket.Wait(ctx); err != nil {
-		slog.Warn("transcription", append(from, "state", "failed", "reason", failureKind(err))...)
-		return transcription{}, err
+		return nil, err
 	}
-	waited := time.Since(arrived)
-	started()
+	return []any{"wait_ms", time.Since(arrived).Milliseconds()}, nil
+}
 
-	engineCtx, cancel := context.WithTimeout(ctx, s.cfg.EngineTimeout)
-	defer cancel()
+func logFailure(attrs []any, err error) {
+	slog.Warn("transcription", append(attrs, "state", "failed", "reason", failureKind(err))...)
+}
+
+// transcribe runs the engine in the slot of the ticket, frees the slot and corrects the
+// text if asked. It writes one log line that starts with attrs: numbers and states only,
+// never text, audio or anything the client or an upstream service wrote. patience is how
+// long it waits for a worker that takes no connections.
+func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, attrs []any, audio engine.AudioRef, p job.Params, patience time.Duration) (job.Result, error) {
 	begin := time.Now()
-	res, err := s.engineFor(req.Engine).Transcribe(engineCtx, req.audio(), req.opts())
+	res, err := s.callEngine(ctx, audio, p, patience)
 	ticket.Done()
-	attrs := append(from, "wait_ms", waited.Milliseconds(), "engine_ms", time.Since(begin).Milliseconds())
+	attrs = append(attrs, "engine_ms", time.Since(begin).Milliseconds())
 	if err != nil {
-		slog.Warn("transcription", append(attrs, "state", "failed", "reason", failureKind(err))...)
-		return transcription{}, err
+		logFailure(attrs, err)
+		return job.Result{}, err
 	}
 
-	out := transcription{Result: res}
+	out := job.Result{Result: res}
 	attrs = append(attrs, "state", "done", "audio_s", res.AudioDurationS, "chars", utf8.RuneCountInString(res.Text))
-	if req.Correct {
+	if p.Correct {
 		c := s.corrector.Correct(ctx, res.Text)
 		out.CorrectedText, out.Correction = c.Text, &c.Info
 		attrs = append(attrs, "correction", c.Info.Status, "correction_ms", c.Info.LatencyMS)
@@ -330,6 +349,26 @@ func (s *Server) transcribe(ctx context.Context, ticket *limit.Ticket, from []an
 	return out, nil
 }
 
+func (s *Server) callEngine(ctx context.Context, audio engine.AudioRef, p job.Params, patience time.Duration) (engine.Result, error) {
+	eng := s.engineFor(p.Engine)
+	giveUp := time.Now().Add(patience)
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, s.cfg.EngineTimeout)
+		res, err := eng.Transcribe(callCtx, audio, engine.Options{Language: p.Language, Model: p.Model})
+		cancel()
+		if !engine.Unreachable(err) || !time.Now().Before(giveUp) {
+			return res, err
+		}
+		select {
+		case <-time.After(workerRetryPause):
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-s.work.Stopping().Done():
+			return res, context.Canceled // the job waits for the next start instead
+		}
+	}
+}
+
 // failureKind names an error for the log. The error itself may hold paths, URLs or
 // a message of the worker.
 func failureKind(err error) string {
@@ -341,6 +380,10 @@ func failureKind(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case engine.Unreachable(err):
+		return "worker_unreachable"
+	case engine.Lost(err):
+		return "worker_lost"
 	default:
 		return "engine_error"
 	}
@@ -351,15 +394,6 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 		"commit":     buildinfo.Commit,
 		"build_time": buildinfo.BuildTime,
 	})
-}
-
-func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
-	j, ok := s.store.Get(r.PathValue("id"))
-	if !ok {
-		writeError(w, http.StatusNotFound, "job not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, j)
 }
 
 func newID() string {

@@ -26,7 +26,7 @@ const (
 type Gate struct {
 	mu      sync.Mutex
 	slots   int // free slots
-	places  int // free places
+	places  int // free places; below zero after Reserve
 	waiting [2][]chan struct{}
 }
 
@@ -40,11 +40,20 @@ func New(running, waiting int) *Gate {
 func (g *Gate) Enter(p Priority) (*Ticket, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.places == 0 {
+	if g.places <= 0 {
 		return nil, ErrFull
 	}
 	g.places--
 	return &Ticket{gate: g, priority: p}, nil
+}
+
+// Reserve takes a place even when none is free, for work that was admitted before. New
+// requests are refused until enough places are given back. The caller must call Leave.
+func (g *Gate) Reserve(p Priority) *Ticket {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.places--
+	return &Ticket{gate: g, priority: p}
 }
 
 // Ticket is one admitted request. Its methods are called from one goroutine at a time.

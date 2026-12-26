@@ -12,15 +12,16 @@ func TestInProcRunsAllTasks(t *testing.T) {
 	var mu sync.Mutex
 	count := 0
 	var wg sync.WaitGroup
+	q.Consume(func(context.Context, string) {
+		mu.Lock()
+		count++
+		mu.Unlock()
+		wg.Done()
+	})
 
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
-		err := q.Submit(func(ctx context.Context) {
-			mu.Lock()
-			count++
-			mu.Unlock()
-			wg.Done()
-		})
+		err := q.Submit("job")
 		if err != nil {
 			t.Fatalf("submit %d: %v", i, err)
 		}
@@ -34,7 +35,7 @@ func TestInProcRunsAllTasks(t *testing.T) {
 	if err := q.Shutdown(context.Background()); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
-	if err := q.Submit(func(context.Context) {}); err == nil {
+	if err := q.Submit("job"); err == nil {
 		t.Fatal("submit after shutdown should fail")
 	}
 }
