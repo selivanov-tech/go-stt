@@ -42,12 +42,14 @@ func newTelegram(base string, token Secret) *telegram {
 }
 
 type update struct {
-	ID      int64    `json:"update_id"`
-	Message *message `json:"message"`
+	ID      int64          `json:"update_id"`
+	Message *message       `json:"message"`
+	Press   *callbackQuery `json:"callback_query"`
 }
 
 type message struct {
 	ID   int64 `json:"message_id"`
+	Date int64 `json:"date"` // 0 when the bot cannot see the message any more
 	Chat struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
@@ -160,14 +162,14 @@ func (t *telegram) post(ctx context.Context, timeout time.Duration, method, cont
 	return nil
 }
 
-// getUpdates long-polls for messages. Each update is decoded on its own, so one
+// getUpdates long-polls for messages and presses of the button. Each update is decoded on its own, so one
 // with an unexpected shape cannot block the ones after it.
 func (t *telegram) getUpdates(ctx context.Context, offset int64, wait time.Duration, limit int) ([]update, error) {
 	params := map[string]any{
 		"offset":          offset,
 		"limit":           limit,
 		"timeout":         int(wait.Seconds()),
-		"allowed_updates": []string{"message"},
+		"allowed_updates": []string{"message", "callback_query"},
 	}
 	var raw []json.RawMessage
 	if err := t.call(ctx, wait+callTimeout, "getUpdates", params, &raw); err != nil {
@@ -222,6 +224,19 @@ func unsureAnswer(err error) error {
 
 func (t *telegram) editMessage(ctx context.Context, chat, id int64, text string) error {
 	return t.call(ctx, callTimeout, "editMessageText", map[string]any{"chat_id": chat, "message_id": id, "text": text}, nil)
+}
+
+// answerCallbackQuery ends the waiting sign of a button. A text is shown as an alert.
+func (t *telegram) answerCallbackQuery(ctx context.Context, id, alert string) error {
+	params := map[string]any{"callback_query_id": id}
+	if alert != "" {
+		params["text"], params["show_alert"] = alert, true
+	}
+	return t.call(ctx, callTimeout, "answerCallbackQuery", params, nil)
+}
+
+func (t *telegram) removeButton(ctx context.Context, chat, id int64) error {
+	return t.call(ctx, callTimeout, "editMessageReplyMarkup", map[string]any{"chat_id": chat, "message_id": id}, nil)
 }
 
 func (t *telegram) sendTyping(ctx context.Context, chat int64) error {

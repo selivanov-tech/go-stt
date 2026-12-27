@@ -146,7 +146,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ok(map[string]any{"message_id": id})
-	case "editMessageText", "deleteMessage":
+	case "editMessageText", "editMessageReplyMarkup", "deleteMessage":
 		id, _ := call.params["message_id"].(float64)
 		f.mu.Lock()
 		i := slices.IndexFunc(f.shown, func(m shownMessage) bool { return m.id == int(id) && m.chat == call.chat() })
@@ -154,6 +154,8 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case i < 0:
 		case method == "deleteMessage":
 			f.shown = slices.Delete(f.shown, i, i+1)
+		case method == "editMessageReplyMarkup":
+			f.shown[i].button = call.button()
 		default:
 			f.shown[i].text = call.text()
 		}
@@ -166,6 +168,16 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ok(true)
 	case "getFile":
 		name, content := "voice/secret_path.oga", f.file
+		if id, ok := strings.CutPrefix(fmt.Sprint(call.params["file_id"]), "sent-"); ok { // a file of the bot
+			name = "documents/secret_path-" + id + ".txt"
+			f.mu.Lock()
+			for _, m := range f.shown {
+				if fmt.Sprint(m.id) == id {
+					content = []byte(textMark + m.text)
+				}
+			}
+			f.mu.Unlock()
+		}
 		if f.local != "" {
 			name = f.store(name, content)
 		}
@@ -175,7 +187,17 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write(f.file)
+		content := f.file
+		if _, id, ok := strings.Cut(r.URL.Path, "documents/secret_path-"); ok {
+			f.mu.Lock()
+			for _, m := range f.shown {
+				if fmt.Sprintf("%d.txt", m.id) == id {
+					content = []byte(textMark + m.text)
+				}
+			}
+			f.mu.Unlock()
+		}
+		_, _ = w.Write(content)
 	default:
 		ok(true)
 	}
@@ -266,6 +288,38 @@ func (f *fakeTelegram) pushFrom(chat int64, chatType string, content map[string]
 	}
 	f.updates = append(f.updates, map[string]any{"update_id": 9000 + n, "message": msg})
 	return int64(100 + n)
+}
+
+// press queues a press of the button under a file the bot has sent.
+func (f *fakeTelegram) press(from int64, m shownMessage, change func(query, message map[string]any)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	msg := map[string]any{
+		"message_id": m.id, "date": 1700000000,
+		"chat":     map[string]any{"id": m.chat, "type": "private", "first_name": "Secretname"},
+		"document": map[string]any{"file_id": fmt.Sprintf("sent-%d", m.id), "file_name": "secret_file.txt"},
+	}
+	query := map[string]any{
+		"id": "77", "data": buttonData, "message": msg,
+		"from": map[string]any{"id": from, "username": "secret_username"},
+	}
+	if change != nil {
+		change(query, msg)
+	}
+	f.updates = append(f.updates, map[string]any{"update_id": 9001 + len(f.updates), "callback_query": query})
+}
+
+// inChat returns what the bot has in a chat now.
+func (f *fakeTelegram) inChat(chat int64) []shownMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []shownMessage
+	for _, m := range f.shown {
+		if m.chat == chat {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // made returns the calls of the given methods, in order.

@@ -65,6 +65,7 @@ type Bot struct {
 	stt      *sttClient
 	allowed  map[int64]bool
 	refusals *refusals
+	presses  *presses
 	now      func() time.Time
 	timing   timing
 
@@ -104,6 +105,7 @@ func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 		stt:      newSTT(cfg.STTURL, cfg.STTToken),
 		allowed:  allowed,
 		refusals: newRefusals(),
+		presses:  newPresses(),
 		now:      time.Now,
 		timing:   defaultTiming,
 	}
@@ -217,7 +219,11 @@ func (b *Bot) poll(ctx, work context.Context) error {
 		for _, u := range updates {
 			if s := b.window.add(u.ID); s != nil {
 				fresh++
-				b.take(work, u.Message, s, catchingUp)
+				if u.Press != nil {
+					b.takePress(work, u.Press, s)
+				} else {
+					b.take(work, u.Message, s, catchingUp)
+				}
 			}
 		}
 		catchingUp = catchingUp && fresh > 0
