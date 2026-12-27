@@ -2,11 +2,15 @@ package store
 
 import (
 	"context"
+	"errors"
+	"io"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/selivanov-tech/go-stt/internal/engine"
 	"github.com/selivanov-tech/go-stt/internal/job"
 )
 
@@ -101,21 +105,39 @@ type MemoryAudio struct {
 
 func NewMemoryAudio() *MemoryAudio { return &MemoryAudio{data: make(map[string]string)} }
 
-func (m *MemoryAudio) Put(_ context.Context, key, data string) error {
+func (m *MemoryAudio) Put(_ context.Context, key string, data io.Reader, size int64) error {
+	var b strings.Builder
+	b.Grow(int(size))
+	if err := copyExactly(&b, data, size); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.data[key] = data
+	m.data[key] = b.String()
 	return nil
 }
 
-func (m *MemoryAudio) Get(_ context.Context, key string) (string, error) {
+func (m *MemoryAudio) Open(_ context.Context, key string) (io.ReadCloser, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	data, ok := m.data[key]
 	if !ok {
-		return "", ErrNotFound
+		return nil, ErrNotFound
 	}
-	return data, nil
+	return io.NopCloser(strings.NewReader(data)), nil
+}
+
+func (m *MemoryAudio) Link(context.Context, string) (engine.AudioRef, error) {
+	return engine.AudioRef{}, ErrNoLink
+}
+
+// copyExactly fails when data is shorter or longer than size.
+func copyExactly(to io.Writer, data io.Reader, size int64) error {
+	n, err := io.Copy(to, io.LimitReader(data, size+1))
+	if err == nil && n != size {
+		err = errors.New("the recording has another size than announced")
+	}
+	return err
 }
 
 func (m *MemoryAudio) Delete(_ context.Context, key string) error {

@@ -153,7 +153,7 @@ func TestRecoveryAfterEveryPointOfDeath(t *testing.T) {
 		j.ID, j.CreatedAt, j.Params = id, now, job.Params{Engine: "python:mock"}
 		j.Audio.Key = id
 		if withAudio {
-			if err := b.Audio.Put(t.Context(), id, audioB64); err != nil {
+			if err := b.Audio.Put(t.Context(), id, strings.NewReader(audioB64), int64(len(audioB64))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -420,7 +420,7 @@ func TestRecoveryBeyondTheLimits(t *testing.T) {
 	b := openData(t, path)
 	for i := range 12 {
 		id := fmt.Sprintf("job%02d", i)
-		_ = b.Audio.Put(t.Context(), id, audioB64)
+		_ = b.Audio.Put(t.Context(), id, strings.NewReader(audioB64), int64(len(audioB64)))
 		if err := b.Jobs.Put(t.Context(), job.Job{ID: id, Status: job.StatusQueued, CreatedAt: time.Now(), Params: job.Params{Engine: "mock"}, Audio: job.Audio{Key: id}}); err != nil {
 			t.Fatal(err)
 		}
@@ -460,7 +460,7 @@ func (f failingJobs) Put(ctx context.Context, j job.Job) error {
 
 type failingAudio struct{ store.Audio }
 
-func (failingAudio) Put(context.Context, string, string) error { return errDisk }
+func (failingAudio) Put(context.Context, string, io.Reader, int64) error { return errDisk }
 
 func TestAJobThatCannotBeStoredIsRefused(t *testing.T) {
 	worker := serve(t, recognize(rawText))

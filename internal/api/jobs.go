@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/correct"
@@ -85,7 +88,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now(),
 	}
 	if req.AudioBase64 != "" {
-		j.Audio.Key = j.ID
+		j.Audio.Key, j.Audio.Size = j.ID, int64(len(req.AudioBase64))
 	}
 	// A client that leaves now must not stop the job halfway into the store.
 	if err := s.accept(context.WithoutCancel(r.Context()), j, req.AudioBase64, ticket); err != nil {
@@ -106,7 +109,7 @@ func (s *Server) accept(ctx context.Context, j job.Job, audio string, ticket *li
 		s.deleteAudio(ctx, j.Audio.Key)
 	}
 	if j.Audio.Key != "" {
-		if err := s.audio.Put(ctx, j.Audio.Key, audio); err != nil {
+		if err := s.audio.Put(ctx, j.Audio.Key, strings.NewReader(audio), int64(len(audio))); err != nil {
 			undo()
 			return err
 		}
@@ -227,10 +230,31 @@ func (s *Server) audioOf(ctx context.Context, a job.Audio) (engine.AudioRef, err
 		return ref, nil
 	}
 	err := retryStorage(ctx, func() (err error) {
-		ref.Base64, err = s.audio.Get(ctx, a.Key)
+		ref.Base64, err = s.inline(ctx, a)
 		return err
 	})
 	return ref, err
+}
+
+// inline reads a recording into the text that goes inside a request to the worker.
+func (s *Server) inline(ctx context.Context, a job.Audio) (string, error) {
+	r, err := s.audio.Open(ctx, a.Key)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = r.Close() }()
+	var text strings.Builder
+	if !a.Raw {
+		text.Grow(int(a.Size))
+		_, err = io.Copy(&text, r)
+		return text.String(), err
+	}
+	text.Grow(base64.StdEncoding.EncodedLen(int(a.Size)))
+	enc := base64.NewEncoder(base64.StdEncoding, &text)
+	if _, err = io.Copy(enc, r); err == nil {
+		err = enc.Close()
+	}
+	return text.String(), err
 }
 
 // finish stores the outcome and then deletes the audio, in this order: a job without an

@@ -17,7 +17,7 @@ func TestDirSurvivesReopening(t *testing.T) {
 	path := t.TempDir() + "/data"
 	b := openDir(t, path)
 	put(t, b, job.Job{ID: "a", Status: job.StatusQueued, Audio: job.Audio{Key: "a"}})
-	if err := b.Audio.Put(t.Context(), "a", "sound"); err != nil {
+	if err := b.Audio.Put(t.Context(), "a", strings.NewReader("sound"), 5); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Close(); err != nil {
@@ -29,7 +29,7 @@ func TestDirSurvivesReopening(t *testing.T) {
 	if err != nil || !slices.Equal(idsOf(left), []string{"a"}) {
 		t.Fatalf("Unfinished = %v, %v", left, err)
 	}
-	if data, err := b.Audio.Get(t.Context(), "a"); err != nil || data != "sound" {
+	if data, err := read(b, "a"); err != nil || data != "sound" {
 		t.Fatalf("audio = %q, %v", data, err)
 	}
 }
@@ -50,7 +50,7 @@ func TestDirIsPrivate(t *testing.T) {
 	path := t.TempDir() + "/parent/data"
 	b := openDir(t, path)
 	put(t, b, job.Job{ID: "a", Status: job.StatusQueued})
-	if err := b.Audio.Put(t.Context(), "a", "sound"); err != nil {
+	if err := b.Audio.Put(t.Context(), "a", strings.NewReader("sound"), 5); err != nil {
 		t.Fatal(err)
 	}
 	files := 0
@@ -99,10 +99,10 @@ func TestDirNamesCannotLeaveIt(t *testing.T) {
 		if _, err := b.Jobs.Get(t.Context(), name); !errors.Is(err, ErrNotFound) {
 			t.Errorf("Get(%q) = %v, want ErrNotFound", name, err)
 		}
-		if _, err := b.Audio.Get(t.Context(), name); !errors.Is(err, ErrNotFound) {
+		if _, err := read(b, name); !errors.Is(err, ErrNotFound) {
 			t.Errorf("audio Get(%q) = %v, want ErrNotFound", name, err)
 		}
-		if b.Jobs.Put(t.Context(), job.Job{ID: name}) == nil || b.Audio.Put(t.Context(), name, "x") == nil {
+		if b.Jobs.Put(t.Context(), job.Job{ID: name}) == nil || b.Audio.Put(t.Context(), name, strings.NewReader("x"), 1) == nil {
 			t.Errorf("Put(%q) must be refused", name)
 		}
 		_, _ = b.Jobs.Delete(t.Context(), name), b.Audio.Delete(t.Context(), name)
@@ -175,18 +175,64 @@ func TestDirErrorsHoldNoPath(t *testing.T) {
 	}
 	ctx := t.Context()
 	_, getErr := b.Jobs.Get(ctx, "secretid")
-	_, audioErr := b.Audio.Get(ctx, "secretid")
+	_, audioErr := read(b, "secretid")
 	_, keysErr := b.Audio.Keys(ctx)
 	_ = b.Close()
 	_, openErr := OpenDir(path)
 	_, fileErr := OpenDir(path + "/lock")
 	for name, err := range map[string]error{
 		"get": getErr, "audio get": audioErr, "keys": keysErr, "open": openErr, "not a directory": fileErr,
-		"put": b.Jobs.Put(ctx, job.Job{ID: "secretid"}), "audio put": b.Audio.Put(ctx, "secretid", "x"),
+		"put": b.Jobs.Put(ctx, job.Job{ID: "secretid"}), "audio put": b.Audio.Put(ctx, "secretid", strings.NewReader("x"), 1),
 		"delete": b.Jobs.Delete(ctx, "secretid"),
 	} {
 		if err == nil || errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "secretid") {
 			t.Errorf("%s: %v; want an error without a path or an id", name, err)
 		}
 	}
+}
+
+// The worker has the folder mounted: it must stay the same one, and hold no job record.
+func TestDirKeepsItsAudioFolder(t *testing.T) {
+	path := t.TempDir() + "/data"
+	folder := func() os.FileInfo {
+		info, err := os.Stat(path + "/audio")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	b := openDir(t, path)
+	first := folder()
+	put(t, b, job.Job{ID: "a", Status: job.StatusQueued})
+	if err := b.Audio.Put(t.Context(), "a", strings.NewReader("sound"), 5); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(path + "/audio"); len(entries) != 1 || entries[0].Name() != "a" {
+		t.Errorf("audio/ holds %v, want the recording only", entries)
+	}
+	_ = b.Audio.Delete(t.Context(), "a")
+	_ = b.Close()
+	openDir(t, path)
+	if !os.SameFile(first, folder()) {
+		t.Error("audio/ was replaced")
+	}
+}
+
+func TestLink(t *testing.T) {
+	b, err := OpenDir(t.TempDir()+"/data", WithWorkerPath("/srv/audio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	if ref, err := b.Audio.Link(t.Context(), "a1"); err != nil || ref.Path != "/srv/audio/a1" {
+		t.Errorf("Link = %+v, %v", ref, err)
+	}
+	if _, err := b.Audio.Link(t.Context(), "../jobs/a1"); err == nil {
+		t.Error("a link outside the folder")
+	}
+	eachBackend(t, func(t *testing.T, b *Backend) {
+		if _, err := b.Audio.Link(t.Context(), "a1"); !errors.Is(err, ErrNoLink) {
+			t.Errorf("Link without a shared folder = %v, want ErrNoLink", err)
+		}
+	})
 }

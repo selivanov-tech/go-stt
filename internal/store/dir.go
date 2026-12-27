@@ -1,13 +1,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/selivanov-tech/go-stt/internal/engine"
 	"github.com/selivanov-tech/go-stt/internal/job"
 )
 
@@ -28,6 +32,13 @@ const (
 // A name reaches the file system only in this form: a job id also comes from a URL.
 var namePattern = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
 
+// DirOption changes a part of OpenDir.
+type DirOption func(*dirAudio)
+
+// WithWorkerPath says under which path the worker sees the folder audio/. Without it the
+// worker gets no link.
+func WithWorkerPath(path string) DirOption { return func(d *dirAudio) { d.workerPath = path } }
+
 // OpenDir keeps jobs and audio in files of one directory:
 //
 //	lock            held while the backend is open
@@ -37,11 +48,14 @@ var namePattern = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
 // The directory belongs to one process on one machine: a second OpenDir fails until the
 // first process ends, even if it was killed. A network file system may not keep that
 // promise.
-func OpenDir(path string) (*Backend, error) {
-	if err := os.MkdirAll(path, 0o700); err != nil {
+//
+// The folders are created once and never replaced: a worker in a container has audio/
+// mounted and would keep the old one.
+func OpenDir(dir string, opts ...DirOption) (*Backend, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, dirError("create", err)
 	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(dir)
 	if err != nil {
 		return nil, dirError("open", err)
 	}
@@ -50,11 +64,11 @@ func OpenDir(path string) (*Backend, error) {
 		return nil, errors.New("data directory: other users have access to it, want mode 700")
 	}
 	// The descriptor is closed on exec, so a child process does not keep the lock.
-	lock, err := os.OpenFile(filepath.Join(path, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, dirError("open", err)
 	}
-	b, err := openLocked(path, lock)
+	b, err := openLocked(dir, lock, opts)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -62,7 +76,7 @@ func OpenDir(path string) (*Backend, error) {
 	return b, nil
 }
 
-func openLocked(path string, lock *os.File) (*Backend, error) {
+func openLocked(root string, lock *os.File, opts []DirOption) (*Backend, error) {
 	err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, errors.New("data directory: another instance is using it")
@@ -70,7 +84,7 @@ func openLocked(path string, lock *os.File) (*Backend, error) {
 	if err != nil {
 		return nil, dirError("lock", err)
 	}
-	jobsDir, audioDir := filepath.Join(path, "jobs"), filepath.Join(path, "audio")
+	jobsDir, audioDir := filepath.Join(root, "jobs"), filepath.Join(root, "audio")
 	for _, dir := range []string{jobsDir, audioDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, dirError("create", err)
@@ -79,14 +93,18 @@ func openLocked(path string, lock *os.File) (*Backend, error) {
 			return nil, err
 		}
 	}
-	if err := syncDir(path); err != nil {
+	if err := syncDir(root); err != nil {
 		return nil, dirError("sync", err)
 	}
 	jobs := &dirJobs{dir: jobsDir, max: maxJobs, index: make(map[string]indexEntry)}
 	if err := jobs.load(); err != nil {
 		return nil, err
 	}
-	return &Backend{Jobs: jobs, Audio: &dirAudio{dir: audioDir}, close: lock.Close}, nil
+	audio := &dirAudio{dir: audioDir}
+	for _, opt := range opts {
+		opt(audio)
+	}
+	return &Backend{Jobs: jobs, Audio: audio, close: lock.Close}, nil
 }
 
 // dirJobs keeps one file per job. The index holds what listing needs, without the texts.
@@ -167,7 +185,7 @@ func (d *dirJobs) Put(_ context.Context, j job.Job) error {
 	if err != nil {
 		return errors.New("data directory: the job cannot be encoded")
 	}
-	if err := writeFile(d.dir, j.ID+jobSuffix, string(data)); err != nil {
+	if err := writeFile(d.dir, j.ID+jobSuffix, bytes.NewReader(data), int64(len(data))); err != nil {
 		return err
 	}
 	d.mu.Lock()
@@ -276,20 +294,40 @@ func (d *dirJobs) ids(match func(indexEntry) bool) []string {
 }
 
 // dirAudio keeps one file per recording.
-type dirAudio struct{ dir string }
+type dirAudio struct {
+	dir        string
+	workerPath string
+}
 
-func (d *dirAudio) Put(_ context.Context, key, data string) error {
+func (d *dirAudio) Put(_ context.Context, key string, data io.Reader, size int64) error {
 	if !namePattern.MatchString(key) {
 		return errors.New("data directory: unusable audio key")
 	}
-	return writeFile(d.dir, key, data)
+	return writeFile(d.dir, key, data, size)
 }
 
-func (d *dirAudio) Get(_ context.Context, key string) (string, error) {
+func (d *dirAudio) Open(_ context.Context, key string) (io.ReadCloser, error) {
 	if !namePattern.MatchString(key) {
-		return "", ErrNotFound
+		return nil, ErrNotFound
 	}
-	return readFile(filepath.Join(d.dir, key))
+	f, err := os.Open(filepath.Join(d.dir, key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, dirError("read", err)
+	}
+	return f, nil
+}
+
+func (d *dirAudio) Link(_ context.Context, key string) (engine.AudioRef, error) {
+	if d.workerPath == "" {
+		return engine.AudioRef{}, ErrNoLink
+	}
+	if !namePattern.MatchString(key) {
+		return engine.AudioRef{}, ErrNotFound
+	}
+	return engine.AudioRef{Path: path.Join(d.workerPath, key)}, nil
 }
 
 func (d *dirAudio) Delete(_ context.Context, key string) error {
@@ -315,7 +353,7 @@ func (d *dirAudio) Keys(context.Context) ([]string, error) {
 
 // writeFile replaces a file in one step. After it returns, the file survives a killed
 // process and a power cut.
-func writeFile(dir, name, data string) (err error) {
+func writeFile(dir, name string, data io.Reader, size int64) (err error) {
 	f, err := os.CreateTemp(dir, tmpPrefix+"*") // mode 600
 	if err != nil {
 		return dirError("write", err)
@@ -326,7 +364,7 @@ func writeFile(dir, name, data string) (err error) {
 			_ = os.Remove(f.Name())
 		}
 	}()
-	if _, err := f.WriteString(data); err != nil {
+	if err := copyExactly(f, data, size); err != nil {
 		return dirError("write", err)
 	}
 	if err := f.Sync(); err != nil {

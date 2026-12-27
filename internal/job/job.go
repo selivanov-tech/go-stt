@@ -48,6 +48,8 @@ type Params struct {
 // the client's, passed on as sent.
 type Audio struct {
 	Key  string `json:"key,omitempty"`
+	Raw  bool   `json:"raw,omitempty"`  // stored as sent in a stream; otherwise as base64 text
+	Size int64  `json:"size,omitempty"` // of what is stored
 	URL  string `json:"url,omitempty"`
 	Path string `json:"path,omitempty"`
 }
