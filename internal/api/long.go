@@ -27,7 +27,7 @@ var errShortWindow = errors.New("the window is shorter than the recording")
 
 // nextWindow does one piece of a long recording in the slot of the ticket: a window, or
 // the measurement after the first one.
-func (s *Server) nextWindow(ctx context.Context, ticket *limit.Ticket, j *job.Job, attrs []any, patience time.Duration) (again bool) {
+func (s *Server) nextWindow(ctx context.Context, ticket *limit.Ticket, j *job.Job, attrs []any) (again bool) {
 	w := j.Windows
 	if w == nil {
 		w = &job.Windows{LengthS: float64(s.cfg.WindowSeconds), OverlapS: float64(s.cfg.OverlapSeconds)}
@@ -41,11 +41,11 @@ func (s *Server) nextWindow(ctx context.Context, ticket *limit.Ticket, j *job.Jo
 		err = engine.ErrNoWindows
 	case w.Count > 0 && w.TotalS == 0:
 		attrs = append(attrs, "step", "measure")
-		err = s.measure(ctx, eng, link.Path, w, patience)
+		err = s.measure(ctx, eng, link.Path, w)
 	default:
 		attrs = append(attrs, "window", w.Count+1)
 		var more []any
-		more, err = s.window(ctx, eng, link.Path, j.Params, w, patience)
+		more, err = s.window(ctx, eng, link.Path, j.Params, w)
 		attrs = append(attrs, more...)
 	}
 	ticket.Done()
@@ -59,7 +59,7 @@ func (s *Server) nextWindow(ctx context.Context, ticket *limit.Ticket, j *job.Jo
 		return false
 	}
 
-	j.Windows, j.Attempts, j.Suspect = w, 0, false
+	j.Windows, j.Attempts, j.Suspect, j.AwaySince = w, 0, false, time.Time{}
 	key := j.Audio.Key
 	if w.Complete {
 		j.Audio = job.Audio{} // the recording is not needed any more, the correction works on the text
@@ -73,8 +73,8 @@ func (s *Server) nextWindow(ctx context.Context, ticket *limit.Ticket, j *job.Jo
 	return true
 }
 
-func (s *Server) measure(ctx context.Context, eng engine.Windowed, path string, w *job.Windows, patience time.Duration) error {
-	return s.callWorker(ctx, s.cfg.WindowTimeout, patience, func(ctx context.Context) error {
+func (s *Server) measure(ctx context.Context, eng engine.Windowed, path string, w *job.Windows) error {
+	return s.callWorker(ctx, s.cfg.WindowTimeout, 0, func(ctx context.Context) error {
 		length, seek, err := eng.Length(ctx, path)
 		if err == nil {
 			w.TotalS, w.Seek = max(length, w.DoneS), seek
@@ -85,7 +85,7 @@ func (s *Server) measure(ctx context.Context, eng engine.Windowed, path string, 
 
 // window recognizes the next window and joins its words to the ones before. It changes w
 // only when everything went well.
-func (s *Server) window(ctx context.Context, eng engine.Windowed, path string, p job.Params, w *job.Windows, patience time.Duration) (attrs []any, err error) {
+func (s *Server) window(ctx context.Context, eng engine.Windowed, path string, p job.Params, w *job.Windows) (attrs []any, err error) {
 	from := 0.0
 	if w.Count > 0 {
 		from = max(0, w.DoneS-w.OverlapS)
@@ -96,7 +96,7 @@ func (s *Server) window(ctx context.Context, eng engine.Windowed, path string, p
 	}
 	length := min(w.LengthS, end-from)
 	var res engine.WindowResult
-	err = s.callWorker(ctx, s.cfg.WindowTimeout, patience, func(ctx context.Context) (err error) {
+	err = s.callWorker(ctx, s.cfg.WindowTimeout, 0, func(ctx context.Context) (err error) {
 		res, err = eng.Window(ctx, path, engine.Options{Language: p.Language, Model: p.Model},
 			engine.Window{OffsetS: from, DurationS: length, Seek: w.Seek})
 		return err
@@ -143,6 +143,16 @@ func (s *Server) windowFailed(ctx context.Context, j *job.Job, attrs []any, err 
 	if errors.As(err, &we) {
 		code = we.Code
 	}
+	if engine.Unreachable(err) {
+		slog.Warn("transcription", append(attrs, "state", "waiting", "reason", failureKind(err))...)
+		again, expired := s.waitForWorker(ctx, j, s.cfg.WorkerWait)
+		if expired {
+			logFailure(origin("job", j.Consumer), err)
+			s.fail(ctx, j, codeWorkerAway, fmt.Sprintf("the recognizer could not be reached for %v", s.cfg.WorkerWait))
+		}
+		return again
+	}
+	j.AwaySince = time.Time{}
 	logFailure(attrs, err)
 	switch {
 	case s.interrupted(err):
@@ -159,7 +169,7 @@ func (s *Server) windowFailed(ctx context.Context, j *job.Job, attrs []any, err 
 	case code == http.StatusBadRequest:
 		s.fail(ctx, j, codeUnreadable, "the recording cannot be read")
 		return false
-	case code == http.StatusUnprocessableEntity, engine.Unreachable(err),
+	case code == http.StatusUnprocessableEntity,
 		errors.Is(err, engine.ErrNoWindows), errors.Is(err, engine.ErrOldWorker):
 		s.fail(ctx, j, codeEngineError, "the recognizer failed: "+failureKind(err)) // the same next time
 		return false

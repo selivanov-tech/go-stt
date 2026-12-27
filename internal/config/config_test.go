@@ -249,7 +249,7 @@ func TestStartErrorsDoNotRepeatDurations(t *testing.T) {
 
 func TestLoadLongRecordings(t *testing.T) {
 	keys := []string{"STORE", "DATA_DIR", "WORKER_AUDIO_DIR", "MAX_UPLOAD_MB", "MAX_JOB_SECONDS", "WINDOW_SECONDS",
-		"WINDOW_OVERLAP_SECONDS", "WINDOW_TIMEOUT", "LONG_WINDOWS", "CORRECT_PARALLEL", "QUEUE_WORKERS"}
+		"WINDOW_OVERLAP_SECONDS", "WINDOW_TIMEOUT", "WORKER_WAIT", "LONG_WINDOWS", "CORRECT_PARALLEL", "QUEUE_WORKERS"}
 	load := func(t *testing.T, env map[string]string) (Config, error) {
 		for _, key := range keys {
 			t.Setenv("STT_"+key, env[key])
@@ -267,7 +267,7 @@ func TestLoadLongRecordings(t *testing.T) {
 
 	c, err := load(t, nil)
 	if err != nil || c.MaxUploadMB != 24 || c.MaxJobSeconds != 9000 || c.WindowSeconds != 120 || c.OverlapSeconds != 10 ||
-		c.WindowTimeout != 3*time.Minute || c.LongWindows != 0 || c.CorrectParallel != 4 {
+		c.WindowTimeout != 3*time.Minute || c.WorkerWait != 15*time.Minute || c.LongWindows != 0 || c.CorrectParallel != 4 {
 		t.Errorf("defaults = %+v, %v", c, err)
 	}
 	if c, err := load(t, with("LONG_WINDOWS", "3")); err != nil || c.MaxUploadMB != 300 || c.WorkerAudioDir != "/srv/audio" || c.LongWindows != 3 {
@@ -276,7 +276,7 @@ func TestLoadLongRecordings(t *testing.T) {
 	for _, bad := range [][]string{
 		{"STORE", "memory"}, {"WORKER_AUDIO_DIR", "audio"}, {"WORKER_AUDIO_DIR", "", "MAX_UPLOAD_MB", "300"},
 		{"MAX_UPLOAD_MB", "0"}, {"MAX_UPLOAD_MB", "300MB"}, {"MAX_JOB_SECONDS", "0"}, {"WINDOW_SECONDS", "5"}, {"WINDOW_SECONDS", "601"},
-		{"WINDOW_OVERLAP_SECONDS", "61"}, {"WINDOW_OVERLAP_SECONDS", "0"}, {"WINDOW_TIMEOUT", "180"},
+		{"WINDOW_OVERLAP_SECONDS", "61"}, {"WINDOW_OVERLAP_SECONDS", "0"}, {"WINDOW_TIMEOUT", "180"}, {"WORKER_WAIT", "15"},
 		{"LONG_WINDOWS", "0"}, {"LONG_WINDOWS", "5"}, {"CORRECT_PARALLEL", "0"},
 	} {
 		if _, err := load(t, with(bad...)); err == nil {

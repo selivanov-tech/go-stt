@@ -38,6 +38,7 @@ const (
 	DefaultWindowSeconds   = 120
 	DefaultOverlapSeconds  = 10
 	DefaultWindowTimeout   = 3 * time.Minute
+	DefaultWorkerWait      = 15 * time.Minute
 	DefaultCorrectParallel = 4
 
 	// MaxInlineUploadMB is what fits into a request to the worker as base64.
@@ -69,6 +70,7 @@ type Config struct {
 	WindowSeconds  int           // one piece of a long recording
 	OverlapSeconds int           // what neighbouring windows share
 	WindowTimeout  time.Duration // cap for one window
+	WorkerWait     time.Duration // how long a recording waits for a worker that is away
 	LongWindows    int           // windows of long recordings at once; 0: one less than QueueWorkers
 
 	CorrectAPIKey    string        // LLM key; empty means correction is unavailable. Never log it.
@@ -92,6 +94,7 @@ func Load() Config {
 	window, windowErr := intSetting("STT_WINDOW_SECONDS", DefaultWindowSeconds, 10)
 	overlap, overlapErr := intSetting("STT_WINDOW_OVERLAP_SECONDS", DefaultOverlapSeconds, 2)
 	windowTimeout, windowTimeoutErr := durationSetting("STT_WINDOW_TIMEOUT", DefaultWindowTimeout)
+	workerWait, workerWaitErr := durationSetting("STT_WORKER_WAIT", DefaultWorkerWait)
 	long, longErr := intSetting("STT_LONG_WINDOWS", 0, 1)
 	parallel, parallelErr := intSetting("STT_CORRECT_PARALLEL", DefaultCorrectParallel, 1)
 	workerAudioDir := os.Getenv("STT_WORKER_AUDIO_DIR")
@@ -123,6 +126,7 @@ func Load() Config {
 		WindowSeconds:  window,
 		OverlapSeconds: overlap,
 		WindowTimeout:  windowTimeout,
+		WorkerWait:     workerWait,
 		LongWindows:    long,
 
 		CorrectAPIKey:    strings.TrimSpace(os.Getenv("STT_CORRECT_API_KEY")),
@@ -134,7 +138,7 @@ func Load() Config {
 
 		Tokens: tokens,
 		loadErr: errors.Join(workersErr, bufferErr, jobTTLErr, drainErr, maxJobErr, windowErr, overlapErr,
-			windowTimeoutErr, longErr, parallelErr, uploadErr, tokensErr),
+			windowTimeoutErr, workerWaitErr, longErr, parallelErr, uploadErr, tokensErr),
 	}
 }
 

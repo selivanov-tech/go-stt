@@ -94,6 +94,9 @@ func NewServer(cfg config.Config, q queue.Queue, jobs store.Jobs, opts ...Option
 	if cfg.WindowTimeout <= 0 {
 		cfg.WindowTimeout = config.DefaultWindowTimeout
 	}
+	if cfg.WorkerWait <= 0 {
+		cfg.WorkerWait = config.DefaultWorkerWait
+	}
 	if cfg.LongWindows <= 0 {
 		cfg.LongWindows = cfg.QueueWorkers - 1 // one slot stays free for short recordings
 	}

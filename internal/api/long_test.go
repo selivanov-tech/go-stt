@@ -91,6 +91,10 @@ func (f *windowWorker) seen(match func(windowCall) bool) (n int) {
 }
 
 func (f *windowWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" {
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		return
+	}
 	var req struct {
 		Path     string   `json:"audio_path"`
 		Model    string   `json:"model"`

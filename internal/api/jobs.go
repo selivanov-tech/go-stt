@@ -27,8 +27,9 @@ const storageAttempts = 3
 
 // Variables, so tests can shorten them.
 var (
-	workerPatience    = 2 * time.Minute // how long a stored job waits for a worker that is down
-	workerRetryPause  = time.Second
+	workerPatience    = 2 * time.Minute // how long a stored job from JSON waits for a worker that is down
+	workerRetryPause  = time.Second     // grows while the worker is away
+	maxWorkerPause    = 15 * time.Second
 	storageRetryPause = time.Second
 )
 
@@ -210,7 +211,9 @@ func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) 
 	var patience time.Duration
 	waitCtx := ctx
 	if durable {
-		patience = workerPatience
+		if !windowed && !j.Suspect { // the others give the slot back and wait outside
+			patience = workerPatience
+		}
 		var cancel context.CancelFunc
 		waitCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
@@ -252,7 +255,7 @@ func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) 
 		attrs = append(attrs, "attempt", j.Attempts)
 	}
 	if windowed {
-		return s.nextWindow(ctx, ticket, j, attrs, patience)
+		return s.nextWindow(ctx, ticket, j, attrs)
 	}
 	audio, err := s.audioOf(ctx, j.Audio)
 	if err != nil {
@@ -266,8 +269,14 @@ func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) 
 		s.finish(ctx, j, &out, "")
 	case s.interrupted(err):
 		s.putBack(ctx, j)
+	case durable && j.Suspect && engine.Unreachable(err):
+		again, expired := s.waitForWorker(ctx, j, workerPatience)
+		if expired {
+			s.fail(ctx, j, codeEngineError, err.Error())
+		}
+		return again
 	case durable && engine.Lost(err) && j.Attempts < maxAttempts:
-		j.Status, j.Suspect = job.StatusQueued, true
+		j.Status, j.Suspect, j.AwaySince = job.StatusQueued, true, time.Time{}
 		return s.save(ctx, *j)
 	case durable && engine.Lost(err):
 		s.fail(ctx, j, codeGaveUp, fmt.Sprintf("gave up after %d attempts: %v", j.Attempts, err))
@@ -302,6 +311,49 @@ func (s *Server) putBack(ctx context.Context, j *job.Job) {
 	j.Status, j.StartedAt = job.StatusQueued, time.Time{}
 	j.Attempts--
 	s.save(ctx, *j)
+}
+
+// waitForWorker puts a job back whose worker takes no connections, and waits outside the
+// line until somebody answers there again. Inside a slot the job would keep others out: a
+// suspect all of them. expired says that the worker was away for longer than limit.
+func (s *Server) waitForWorker(ctx context.Context, j *job.Job, limit time.Duration) (again, expired bool) {
+	s.putBack(ctx, j) // the worker never saw the audio, so this was no attempt
+	if j.AwaySince.IsZero() {
+		j.AwaySince = time.Now()
+	}
+	for pause := workerRetryPause; ; pause = min(2*pause, maxWorkerPause) {
+		left := time.Until(j.AwaySince.Add(limit))
+		if left <= 0 {
+			return false, true
+		}
+		select {
+		case <-time.After(min(pause, left)):
+		case <-s.work.Stopping().Done():
+			return false, false
+		case <-ctx.Done():
+			return false, false
+		}
+		if s.workerAnswers(ctx) {
+			return true, false
+		}
+	}
+}
+
+// workerAnswers says whether anything takes connections at the address of the worker.
+func (s *Server) workerAnswers(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.WorkerURL+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return true
 }
 
 // workerCode names a failure of the engine for the client.

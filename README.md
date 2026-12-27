@@ -118,10 +118,11 @@ With `STT_WORKER_AUDIO_DIR` the recording is recognized in windows of `STT_WINDO
 - **Joining.** Neighbouring windows are joined at a word that both of them heard, by the times of the words. No LLM is needed, and `text` is the raw joined text.
 - **Progress.** While the job runs, it shows `"progress": {"done_s": 3300, "total_s": 7200}`. When both are equal, the text is being corrected.
 - **Restarts.** The job is stored after every window, so a crash costs one window and a clean stop waits for one.
+- **Worker away.** When the worker takes no connections, the recording leaves its slot, spends no attempt and waits, for up to `STT_WORKER_WAIT`; the other requests are answered meanwhile. Then the job fails with `worker_unavailable`.
 - **Attempts.** A window gets 3 of them; then the whole job fails, because a text with a hole is not a result. A window that broke the connection to the worker is tried again alone, so a recording that kills the worker does not take others along. An attempt that a clean stop cut off does not count.
 - **Others do not wait.** At most `STT_LONG_WINDOWS` windows of long recordings run at once, and a free slot goes to `/v1/transcribe` calls and new jobs first. Long means longer than one window.
 
-A failed job has an `error_code`: `too_long` (with `limit_s`), `unreadable_audio`, `gave_up` or `engine_error`.
+A failed job has an `error_code`: `too_long` (with `limit_s`), `unreadable_audio`, `gave_up`, `worker_unavailable` or `engine_error`.
 
 The worker must see the folder `audio/` of `STT_DATA_DIR`, read-only is enough, under the path in `STT_WORKER_AUDIO_DIR`, and as the same user: the folder has mode 700. The folder is never replaced while the service runs. With this setting a client's own `audio_path` is refused, because it could name the recording of somebody else. Without it a stream of up to 24 MiB still works, but goes to the worker whole, inside a request.
 
@@ -255,6 +256,7 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `STT_MAX_JOB_SECONDS` | `9000` | longest recording recognized in windows; keep it equal to the worker's `STT_MAX_AUDIO_SECONDS` |
 | `STT_WINDOW_SECONDS` / `STT_WINDOW_OVERLAP_SECONDS` | `120` / `10` | length of a window (10 to 600) and what neighbours share (2 to half a window) |
 | `STT_WINDOW_TIMEOUT` | `3m` | cap for one window (Go duration) |
+| `STT_WORKER_WAIT` | `15m` | how long a recording recognized in windows waits for a worker that takes no connections (Go duration) |
 | `STT_LONG_WINDOWS` | one less than `STT_QUEUE_WORKERS` | windows of long recordings at once |
 | `STT_JOB_TTL` | `1h` | how long `STT_STORE=dir` keeps a finished job (Go duration) |
 | `STT_DRAIN_TIMEOUT` | `30s` | cap for a clean stop (Go duration) |

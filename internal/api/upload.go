@@ -40,6 +40,7 @@ const (
 	codeUnreadable  = "unreadable_audio"
 	codeGaveUp      = "gave_up"
 	codeEngineError = "engine_error"
+	codeWorkerAway  = "worker_unavailable"
 )
 
 const (

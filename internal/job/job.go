@@ -37,6 +37,10 @@ type Job struct {
 	Error      string    `json:"error,omitempty"`
 	ErrorCode  string    `json:"error_code,omitempty"`
 	LimitS     int       `json:"limit_s,omitempty"` // the length that was exceeded
+
+	// AwaySince is when the worker stopped taking connections. Not stored: a new process
+	// gives the worker the whole time again.
+	AwaySince time.Time `json:"-"`
 }
 
 // Windows is how far the work on a long recording is: everything that a restart must not
