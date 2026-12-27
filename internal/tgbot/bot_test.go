@@ -150,6 +150,7 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 		r.statusGone()
 	})
 	t.Run("stays away", func(t *testing.T) {
+		t.Parallel()
 		r := newRig(t, nil)
 		r.bot.timing.sttOutage = shortOutage
 		r.stt.submit = func(w http.ResponseWriter, _ int) bool { stopping(w); return true }
@@ -219,8 +220,6 @@ func TestStatusMessageIsNotEditedTooOften(t *testing.T) {
 				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"parameters":{"retry_after":3600}}`))
 				return true
 			})
-			r.patience = time.Minute
-			r.bot.cfg.JobTimeout = time.Minute
 			began := time.Now()
 			r.tg.push(friend, voice())
 			r.start()
@@ -292,6 +291,7 @@ func TestShortServiceOutageIsWaitedOut(t *testing.T) {
 }
 
 func TestServiceDown(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.bot.timing.sttOutage = shortOutage
 	r.stt.Close()
@@ -728,6 +728,7 @@ func TestLogsHoldNoPrivateData(t *testing.T) {
 func TestTransportErrorsDoNotLeak(t *testing.T) {
 	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "sendDocument", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
+			t.Parallel()
 			r := newRig(t, nil)
 			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
@@ -759,6 +760,7 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 		},
 	} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			r := newRig(t, withSTTToken)
 			r.bot.timing.sttOutage = shortOutage
 			breakIt(r.stt)

@@ -252,7 +252,6 @@ func TestCleanStopFinishesAcceptedRecordings(t *testing.T) {
 
 func TestCleanStopLeavesTheRestForTheNextStart(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Workers = 1 })
-	r.bot.timing.grace = 5 * time.Second // the temporary messages must go within it
 	g := gate(r.stt)
 	done := r.tg.push(friend, voice())
 	running, waiting := r.tg.push(friend, voice()), r.tg.push(friend, voice())
@@ -313,7 +312,6 @@ func TestBotProcess(t *testing.T) {
 
 func TestHardStopLosesNothing(t *testing.T) {
 	r := newRig(t, nil)
-	r.patience = 30 * time.Second
 	g := gate(r.stt)
 	startProcess := func() (*exec.Cmd, *syncBuffer) {
 		cmd := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=^TestBotProcess$")

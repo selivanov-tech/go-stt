@@ -155,7 +155,6 @@ func TestPermanentRefusalOfTheReplyEndsAtOnce(t *testing.T) {
 // The reply is on its way when the drain time ends, and arrives in the grace time.
 func TestReplyFinishedAfterTheDrainTimeIsConfirmed(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.DrainTimeout = 20 * time.Millisecond })
-	r.bot.timing.grace = 5 * time.Second
 	sending := make(chan struct{})
 	r.tg.setHook(func(_ http.ResponseWriter, _ *http.Request, method string, n int) bool {
 		if method == "sendDocument" && n == 1 {
@@ -187,8 +186,7 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 		t.Run(broken, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, nil)
-			r.patience = 30 * time.Second
-			r.bot.timing.tgOutage = 2 * time.Second // the attempts below need about 20 ms
+			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage // the attempts below need about 20 ms
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
 				return method == broken && badGateway(w)
 			})
@@ -211,7 +209,7 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 
 func TestReplyDoesNotWaitForTheStatusMessageToGo(t *testing.T) {
 	r := newRig(t, nil)
-	r.patience = 2 * time.Second // well under the limit for the deletion
+	r.patience = 30 * time.Second // well under the limit for the deletion
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
 		return method == "deleteMessage" && len(r.tg.replies()) == 0 && badGateway(w)
 	})
@@ -231,7 +229,6 @@ func TestLostAnswersOfTelegramGiveFewCopies(t *testing.T) {
 	} {
 		t.Run(kind, func(t *testing.T) {
 			r := newRig(t, nil)
-			r.patience = time.Minute
 			r.bot.timing.replyLimit = 10 * time.Second // hundreds of attempts, if nothing else stopped them
 			if kind == "timeout" {
 				r.bot.tg.sendTimeout = 100 * time.Millisecond

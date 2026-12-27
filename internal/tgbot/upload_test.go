@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func refuse(w http.ResponseWriter, code int, reason string) bool {
@@ -168,8 +167,6 @@ func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 func TestLargeFileIsStreamed(t *testing.T) {
 	const size = 300 << 20
 	r := newRig(t, func(c *Config) { c.MaxFile = size })
-	r.patience = time.Minute
-	r.bot.cfg.JobTimeout = time.Minute
 	r.useLocalServer()
 	path := r.tg.store("videos/secret_path.mp4", nil)
 	if err := os.Truncate(path, size); err != nil { // sparse: it takes no space on the disk

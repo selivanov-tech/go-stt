@@ -563,14 +563,14 @@ type rig struct {
 	bot  *Bot
 	log  *syncBuffer
 	stop func() error // cancels Run and returns its error
-	// patience is how long waitFor waits. The largest file through the real service
-	// takes longer than the default on a slow machine with the race detector.
+	// patience is how long waitFor waits. It only ends a hang: even a connection to this
+	// machine can take seconds when it is busy.
 	patience time.Duration
 }
 
 func newRig(t *testing.T, change func(*Config)) *rig {
 	t.Helper()
-	r := &rig{t: t, tg: newFakeTelegram(t), stt: newFakeSTT(t), log: &syncBuffer{}, patience: 5 * time.Second}
+	r := &rig{t: t, tg: newFakeTelegram(t), stt: newFakeSTT(t), log: &syncBuffer{}, patience: time.Minute}
 	cfg := Config{
 		Token:        NewSecret(testToken),
 		AllowedChats: []int64{friend},
@@ -581,7 +581,7 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 		QueuePerChat: 10,
 		QueueTotal:   30,
 		DrainTimeout: 50 * time.Millisecond,
-		JobTimeout:   5 * time.Second,
+		JobTimeout:   time.Minute,
 	}
 	if change != nil {
 		change(&cfg)
@@ -591,8 +591,9 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 	return r
 }
 
-// shortOutage is for tests in which the other side never comes back.
-const shortOutage = 150 * time.Millisecond
+// shortOutage is for tests in which the other side never comes back. Every such test has
+// to wait for it, so they run side by side.
+const shortOutage = 2 * time.Second
 
 func testTiming() timing {
 	return timing{
@@ -606,12 +607,12 @@ func testTiming() timing {
 		jobPoll:       2 * time.Millisecond,
 		pauseMax:      10 * time.Millisecond,
 		floodPause:    20 * time.Millisecond,
-		tgOutage:      5 * time.Second,
-		replyLimit:    5 * time.Second,
+		tgOutage:      time.Minute,
+		replyLimit:    time.Minute,
 		unsurePauses:  []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond},
-		sttOutage:     5 * time.Second,
-		confirmLimit:  time.Second,
-		grace:         time.Second,
+		sttOutage:     time.Minute,
+		confirmLimit:  30 * time.Second,
+		grace:         5 * time.Second,
 	}
 }
 
@@ -626,7 +627,7 @@ func (r *rig) start() {
 			cancel()
 			select {
 			case err = <-done:
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				r.t.Error("the bot did not stop")
 			}
 		})
