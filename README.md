@@ -325,10 +325,10 @@ tg-bot logout-cloud          # once, with the bot stopped
 TGBOT_LOCAL_API_URL=http://bot-api:8081 TGBOT_LOCAL_API_FILES_DIR=/files TGBOT_MAX_FILE_MB=300 tg-bot
 ```
 
-- **`logout-cloud`** ends with 0 when the bot is out, now or since an earlier call; with 3 after a temporary failure (call it again); with 1 after a refusal that a repeat does not cure, such as a wrong token. A call within 10 minutes of an earlier logout may be refused too: then wait and call it again.
+- **`logout-cloud`** ends with 0 when the bot is out, now or since an earlier call; with 3 after a temporary failure or a signal (call it again); with 1 after a refusal that a repeat does not cure, such as a wrong token. A call within 10 minutes of an earlier logout may be refused too: then wait and call it again.
 - **Address.** The bot connects only to loopback and private addresses, checked for every connection after DNS, and without a proxy: a wrong setting does not send the token to somebody else's server.
 - **Files.** The server does not serve files over HTTP. It returns a path on its own disk, so the bot must see the server's `--files-dir` at the same absolute path, with write access, and both should run as the same user (the server makes directories with mode 750). Keep the working directory of the server (`--dir`) apart: it holds the session and the unconfirmed updates, and the bot does not need it.
-- **Clean-up.** The bot deletes a recording when go-stt has it, and a text when it has read it. It clears away its own files older than an hour at the start and every hour. The server itself cleans only once a day.
+- **Clean-up.** The bot deletes a recording when go-stt has confirmed that it has it, and a text when it has read it. It clears away its own files older than an hour at the start and every hour, so a file that was missed is gone within two hours. A recording waits for that when the answer to its upload was lost, when `TGBOT_JOB_TIMEOUT` ended during the upload, or when go-stt was away for longer than 5 minutes. While the bot is stopped nothing is cleared, except by the server itself, once a day.
 - **The directory names contain the bot token.** Do not list that directory in a log.
 - **Going back.** `api.telegram.org` takes the bot back 10 minutes after `logout-cloud` at the earliest.
 
