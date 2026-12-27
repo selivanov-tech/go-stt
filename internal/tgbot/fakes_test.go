@@ -52,6 +52,8 @@ type fakeTelegram struct {
 	lastPoll   time.Time
 	// hook may answer a call instead of the fake; n counts calls of that method from 1.
 	hook func(w http.ResponseWriter, r *http.Request, method string, n int) bool
+	// loseAnswer may keep back the answer to a message that is already in the chat.
+	loseAnswer func(w http.ResponseWriter, r *http.Request, text string) bool
 }
 
 type shownMessage struct {
@@ -123,7 +125,11 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.nextID++
 		id := f.nextID
 		f.shown = append(f.shown, shownMessage{id, call.chat(), call.text()})
+		lose := f.loseAnswer
 		f.mu.Unlock()
+		if lose != nil && lose(w, r, call.text()) {
+			return
+		}
 		ok(map[string]any{"message_id": id})
 	case "editMessageText", "deleteMessage":
 		id, _ := call.params["message_id"].(float64)
@@ -322,6 +328,13 @@ func answerJob(job map[string]any) func(http.ResponseWriter, string, int) {
 	}
 }
 
+// hangUp breaks the connection instead of answering.
+func hangUp(w http.ResponseWriter) {
+	if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+		_ = c.Close()
+	}
+}
+
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -389,6 +402,7 @@ func testTiming() timing {
 		pauseMax:     10 * time.Millisecond,
 		floodPause:   20 * time.Millisecond,
 		tgOutage:     5 * time.Second,
+		unsurePauses: []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond},
 		sttOutage:    5 * time.Second,
 		confirmLimit: time.Second,
 		grace:        time.Second,

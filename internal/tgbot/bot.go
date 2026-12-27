@@ -17,22 +17,25 @@ type timing struct {
 	longPoll     time.Duration // how long Telegram holds an empty getUpdates
 	backoffMin   time.Duration // after a failed getUpdates, doubled up to backoffMax
 	backoffMax   time.Duration
-	retryBase    time.Duration // between attempts of one Telegram call, doubled up to pauseMax
-	pauseMax     time.Duration // the same for submitting a job, which starts at jobPoll
-	floodPause   time.Duration // the most to wait before asking again, whatever a 429 says
-	tgOutage     time.Duration // how long one download or one reply may take, failures included
-	typingEvery  time.Duration // Telegram shows "typing" for 5 s
-	pollPause    time.Duration // between getUpdates calls while some work is unfinished
-	jobPoll      time.Duration // between job status requests
-	sttOutage    time.Duration // how long go-stt may be stopping, down or starting
-	confirmLimit time.Duration // for one confirmation at shutdown
-	grace        time.Duration // for clean-up messages after the drain time or a failed download
+	retryBase    time.Duration   // between attempts of one Telegram call, doubled up to pauseMax
+	pauseMax     time.Duration   // the same for submitting a job, which starts at jobPoll
+	floodPause   time.Duration   // the most to wait before asking again, whatever a 429 says
+	tgOutage     time.Duration   // how long one download or one reply may take, failures included
+	unsurePauses []time.Duration // after a message that may have arrived; no more attempts than these and one
+	typingEvery  time.Duration   // Telegram shows "typing" for 5 s
+	pollPause    time.Duration   // between getUpdates calls while some work is unfinished
+	jobPoll      time.Duration   // between job status requests
+	sttOutage    time.Duration   // how long go-stt may be stopping, down or starting
+	confirmLimit time.Duration   // for one confirmation at shutdown
+	grace        time.Duration   // for clean-up messages after the drain time or a failed download
 }
 
 // pollPause must stay above 0.5 s: for the same offset repeated sooner Telegram
 // returns one update only. confirmLimit must stay above 3 s: Telegram may hold a
-// repeated offset that long. At shutdown the bot needs at most Config.DrainTimeout +
-// 2×grace (status message, then reply) + confirmLimit.
+// repeated offset that long. unsurePauses with their attempts must fit into tgOutage and
+// reach far into it: short ones would be over before a short outage is. At shutdown the
+// bot needs at most Config.DrainTimeout + 2×grace (status message, then reply) +
+// confirmLimit.
 var defaultTiming = timing{
 	longPoll:     50 * time.Second,
 	backoffMin:   time.Second,
@@ -41,6 +44,7 @@ var defaultTiming = timing{
 	pauseMax:     10 * time.Second,
 	floodPause:   time.Minute,
 	tgOutage:     5 * time.Minute,
+	unsurePauses: []time.Duration{5 * time.Second, 40 * time.Second, 3 * time.Minute},
 	typingEvery:  4 * time.Second,
 	pollPause:    time.Second,
 	jobPoll:      time.Second,
@@ -638,10 +642,11 @@ func (b *Bot) send(ctx context.Context, limit time.Duration, chat, replyTo int64
 	return parts, nil
 }
 
-// retry repeats fn until it works, fails for good or ctx ends. It returns the last
-// error of fn, but not that of an attempt cut off by ctx: the one before says more.
+// retry repeats fn until it works, fails for good or ctx ends. A message that may have
+// arrived is sent at most len(unsurePauses)+1 times, whatever fails in between. It returns
+// the last error of fn, but not that of an attempt cut off by ctx: the one before says more.
 func (b *Bot) retry(ctx context.Context, fn func() error) error {
-	pause := b.timing.retryBase
+	pause, unsurePauses := b.timing.retryBase, b.timing.unsurePauses
 	var last error
 	for {
 		err := fn()
@@ -652,10 +657,19 @@ func (b *Bot) retry(ctx context.Context, fn func() error) error {
 			return err
 		}
 		last = err
-		if !sleep(ctx, max(pause, min(asCallError(err).retryAfter, b.timing.floodPause))) {
+		ce := asCallError(err)
+		wait := max(pause, min(ce.retryAfter, b.timing.floodPause))
+		if ce.unsure {
+			if len(unsurePauses) == 0 {
+				return err
+			}
+			wait, unsurePauses = unsurePauses[0], unsurePauses[1:]
+		} else {
+			pause = min(pause*2, b.timing.pauseMax)
+		}
+		if !sleep(ctx, wait) {
 			return err
 		}
-		pause = min(pause*2, b.timing.pauseMax)
 	}
 }
 

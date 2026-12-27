@@ -33,6 +33,8 @@ import (
 const (
 	maxRequestBytes   = 32 << 20 // 32 MiB: generous for inline base64 audio
 	maxFieldBytes     = 1 << 10  // engine, model and language
+	maxURLChars       = 2048
+	maxPathChars      = 4096
 	maxErrorBytes     = 2 << 10
 	retryAfterSeconds = "30"
 	stoppingMessage   = "the service is stopping, try again later"
@@ -155,6 +157,13 @@ func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
 		if len(value) > maxFieldBytes {
 			return req, fmt.Errorf("%s is longer than %d bytes", name, maxFieldBytes)
 		}
+	}
+	// A job record keeps both. The error leaves the value out: a URL can carry a signature.
+	if utf8.RuneCountInString(req.AudioURL) > maxURLChars {
+		return req, fmt.Errorf("audio_url is longer than %d characters", maxURLChars)
+	}
+	if utf8.RuneCountInString(req.AudioPath) > maxPathChars {
+		return req, fmt.Errorf("audio_path is longer than %d characters", maxPathChars)
 	}
 	return req, nil
 }

@@ -627,11 +627,6 @@ func TestLogsHoldNoPrivateData(t *testing.T) {
 }
 
 func TestTransportErrorsDoNotLeak(t *testing.T) {
-	hangUp := func(w http.ResponseWriter) {
-		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
-			_ = c.Close()
-		}
-	}
 	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
 			r := newRig(t, nil)
