@@ -77,7 +77,7 @@ Request body (both transcribe routes), one audio field required:
 { "audio_path": "…", "audio_url": "…", "audio_base64": "…", "language": "ru", "engine": "python:mlx_whisper", "model": "large-v3" }
 ```
 
-Requests are capped at 32 MiB; `engine`, `model` and `language` at 1 KiB each. `engine` defaults to `STT_DEFAULT_ENGINE`.
+Requests are capped at 32 MiB; `engine`, `model` and `language` at 1 KiB each, `audio_url` at 2048 characters and `audio_path` at 4096. `engine` defaults to `STT_DEFAULT_ENGINE`.
 
 | Engine spec | Models | Notes |
 |---|---|---|

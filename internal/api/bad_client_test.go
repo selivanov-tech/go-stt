@@ -3,10 +3,14 @@ package api_test
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +149,51 @@ func TestLongFieldsAreRefused(t *testing.T) {
 	}
 }
 
+// A job record holds the address of the audio, and escaping makes it several times longer.
+func TestLongAudioAddressIsRefusedBeforeAnythingIsStored(t *testing.T) {
+	var workerCalls atomic.Int32
+	worker := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		workerCalls.Add(1)
+		recognize(rawText)(w, r)
+	})
+	path := t.TempDir() + "/data"
+	s := startOn(t, dirConfig(), openData(t, path), worker, worker)
+	files := func() (out []string) {
+		err := filepath.WalkDir(path, func(name string, _ fs.DirEntry, err error) error {
+			out = append(out, name)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	empty := files()
+	fields := map[string]int{"audio_url": 2048, "audio_path": 4096}
+	// Characters count, not bytes. The audio beside the address would be stored first.
+	body := func(field string, n int) string {
+		return fmt.Sprintf(`{"audio_base64":%q,%q:%q}`, audioB64, field, strings.Repeat("щ", n))
+	}
+	for field, limit := range fields {
+		for _, route := range routes {
+			code, _, out := post(t, s.URL+route, body(field, limit+1))
+			msg, _ := out["error"].(string)
+			t.Logf("%s, %s of %d characters: %d %q", route, field, limit+1, code, msg)
+			if code != http.StatusBadRequest || msg != fmt.Sprintf("%s is longer than %d characters", field, limit) || out["job_id"] != nil {
+				t.Errorf("%s, %s of %d characters = %d, want 400 that names the field and the limit", route, field, limit+1, code)
+			}
+		}
+	}
+	if left := files(); !slices.Equal(left, empty) || workerCalls.Load() != 0 {
+		t.Errorf("%d calls of the worker, files %v; want none and %v", workerCalls.Load(), left, empty)
+	}
+	for field, limit := range fields {
+		for _, route := range routes {
+			result(t, s.URL, route, body(field, limit))
+		}
+	}
+}
+
 func TestErrorDoesNotRepeatLongFields(t *testing.T) {
 	const limit = 4 << 10
 	long := strings.Repeat("9", 1<<20)
@@ -152,14 +201,14 @@ func TestErrorDoesNotRepeatLongFields(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.Copy(w, r.Body) // a worker error that repeats the request
 	}, llmAnswer(fixedText))
-	longPath := `{"audio_path":"` + long + `"}`
-	for name, body := range map[string]string{"worker error": longPath, "bad type": `{"language":` + long + `}`} {
+	longAudio := `{"audio_base64":"` + long + `"}` // the only field without a limit of its own
+	for name, body := range map[string]string{"worker error": longAudio, "bad type": `{"language":` + long + `}`} {
 		_, _, out := post(t, ts.URL+"/v1/transcribe", body)
 		if msg, _ := out["error"].(string); msg == "" || len(msg) > limit {
 			t.Errorf("%s: the error has %d bytes, want 1 to %d", name, len(msg), limit)
 		}
 	}
-	_, _, submitted := post(t, ts.URL+"/v1/jobs", longPath)
+	_, _, submitted := post(t, ts.URL+"/v1/jobs", longAudio)
 	if msg, _ := waitJob(t, ts.URL, submitted["job_id"])["error"].(string); msg == "" || len(msg) > limit {
 		t.Errorf("job: the error has %d bytes, want 1 to %d", len(msg), limit)
 	}
