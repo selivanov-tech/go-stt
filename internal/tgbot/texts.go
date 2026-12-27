@@ -16,6 +16,7 @@ const (
 	textHelp        = "Пришлите голосовое сообщение, аудиофайл или видео, и я отвечу текстом."
 	textTooBig      = "Файл слишком большой: я могу принять до %d МБ. Пришлите запись покороче или частями."
 	textTooLong     = "Запись слишком длинная: я принимаю до %s. Пришлите её частями."
+	textTooLongOpen = "Запись слишком длинная. Пришлите её частями."
 	textUncorrected = "⚠️ Текст без правки: возможны ошибки в словах и знаках препинания."
 	textPartly      = "⚠️ Часть текста без правки: там возможны ошибки в словах и знаках препинания."
 	textButton      = "Отправить сообщением"
@@ -33,6 +34,9 @@ func tooBigText(limit int64) string { return fmt.Sprintf(textTooBig, limit>>20) 
 
 // tooLongText names the limit in the genitive: "до 2 часов 30 минут".
 func tooLongText(limit time.Duration) string {
+	if limit <= 0 {
+		return textTooLongOpen
+	}
 	word := func(n int, one, many string) string {
 		if n%10 == 1 && n%100 != 11 {
 			return fmt.Sprintf("%d %s", n, one)

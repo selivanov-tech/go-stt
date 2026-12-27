@@ -14,6 +14,7 @@ func TestTooLongText(t *testing.T) {
 		21 * time.Minute:           "до 21 минуты.",
 		90 * time.Second:           "до 90 секунд.",
 		121 * time.Second:          "до 121 секунды.",
+		0:                          "Запись слишком длинная. Пришлите",
 		time.Hour:                  "до 1 часа.",
 		9000 * time.Second:         "до 2 часов 30 минут.",
 		21*time.Hour + time.Minute: "до 21 часа 1 минуты.",
