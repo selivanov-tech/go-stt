@@ -44,13 +44,15 @@ func TestLocalServerMustHaveAPrivateAddress(t *testing.T) {
 }
 
 func TestPublicAddressOfTheLocalServerEndsTheBot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // only ends a hang
+	defer cancel()
 	log := &syncBuffer{}
-	cfg := Config{Token: NewSecret(testToken), LocalAPIURL: "http://8.8.8.8:1", LocalAPIDir: t.TempDir(), Workers: 1}
-	err := New(cfg, slog.New(slog.NewTextHandler(log, nil))).Run(t.Context())
+	cfg := Config{Token: NewSecret(testToken), LocalAPIURL: "http://192.0.2.1:1", LocalAPIDir: t.TempDir(), Workers: 1}
+	err := New(cfg, slog.New(slog.NewTextHandler(log, nil))).Run(ctx)
 	if err == nil || !strings.Contains(err.Error(), "public address refused") {
 		t.Fatalf("err = %v", err)
 	}
-	if s := err.Error() + log.String(); strings.Contains(s, testToken) || strings.Contains(s, "8.8.8.8") {
+	if s := err.Error() + log.String(); strings.Contains(s, testToken) || strings.Contains(s, "192.0.2.1") {
 		t.Fatalf("the token or the address is in the output: %s", s)
 	}
 }
