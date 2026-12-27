@@ -51,6 +51,7 @@ type message struct {
 	} `json:"chat"`
 	Voice     *media `json:"voice"`
 	Audio     *media `json:"audio"`
+	Video     *media `json:"video"`
 	VideoNote *media `json:"video_note"`
 	Document  *media `json:"document"`
 }
@@ -70,18 +71,24 @@ func (m *message) recording() (*media, string) {
 		return m.Voice, "voice"
 	case m.Audio != nil:
 		return m.Audio, "audio"
+	case m.Video != nil:
+		return m.Video, "video"
 	case m.VideoNote != nil:
 		return m.VideoNote, "video_note"
-	case m.Document != nil && isAudioType(m.Document.MimeType):
+	case m.Document != nil && hasSound(m.Document.MimeType):
 		return m.Document, "document"
 	default:
 		return nil, ""
 	}
 }
 
-func isAudioType(mime string) bool {
-	mime = strings.ToLower(mime)
-	return strings.HasPrefix(mime, "audio/") || mime == "application/ogg"
+// hasSound says which documents are taken. The worker finds the sound track of a video.
+func hasSound(mime string) bool {
+	switch mime = strings.ToLower(mime); mime {
+	case "application/ogg", "video/mp4", "video/quicktime", "video/webm":
+		return true
+	}
+	return strings.HasPrefix(mime, "audio/")
 }
 
 // call runs one Bot API method and decodes its result into out (nil to ignore it).

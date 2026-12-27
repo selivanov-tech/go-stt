@@ -24,6 +24,10 @@ func TestRecordingsAreTranscribed(t *testing.T) {
 		"video note":     {"video_note": map[string]any{"file_id": "f", "duration": 3, "length": 240}},
 		"audio document": {"document": file("audio/x-wav")},
 		"ogg document":   {"document": file("application/ogg")},
+		"video":          {"video": file("video/mp4")},
+		"mp4 document":   {"document": file("video/mp4")},
+		"mov document":   {"document": file("video/quicktime")},
+		"webm document":  {"document": file("video/webm")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
@@ -364,7 +368,7 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 
 func TestAudioLengthLimit(t *testing.T) {
 	limit := func(c *Config) { c.MaxAudio = 10 * time.Minute }
-	for _, kind := range []string{"voice", "audio", "video_note"} {
+	for _, kind := range []string{"voice", "audio", "video", "video_note"} {
 		t.Run(kind+" over", func(t *testing.T) {
 			r := newRig(t, limit)
 			r.tg.push(friend, map[string]any{kind: map[string]any{"file_id": "f", "duration": 601}})
@@ -387,8 +391,9 @@ func TestAudioLengthLimit(t *testing.T) {
 
 func TestOtherMessagesGetHelp(t *testing.T) {
 	for name, content := range map[string]map[string]any{
-		"start command":  {"text": "/start"},
-		"video document": {"document": map[string]any{"file_id": "f", "mime_type": "video/mp4"}},
+		"start command": {"text": "/start"},
+		"picture":       {"document": map[string]any{"file_id": "f", "mime_type": "image/png"}},
+		"photo":         {"photo": []any{map[string]any{"file_id": "f"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
