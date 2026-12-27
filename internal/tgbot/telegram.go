@@ -57,6 +57,7 @@ type message struct {
 
 type media struct {
 	FileID   string `json:"file_id"`
+	UniqueID string `json:"file_unique_id"`
 	MimeType string `json:"mime_type"`
 	Size     int64  `json:"file_size"` // 0 when Telegram did not say
 	Duration int64  `json:"duration"`  // seconds; documents have none

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -28,16 +29,21 @@ const (
 // Unwrap on purpose: *url.Error prints the request URL, and a Bot API URL contains
 // the token. Remote error texts are left out too.
 type callError struct {
-	op         string // "telegram getFile", "stt submit"
+	op         string // "telegram getFile", "stt submit"; the first word is the other side
 	kind       errKind
 	code       int           // HTTP status, for kindHTTP
+	reason     string        // what go-stt said, one of knownRefusals
 	retryAfter time.Duration // what a 429 or 503 asked for
-	tooBig     bool          // Telegram refused the file for its size
+	tooBig     bool          // the file was refused for its size
+	limit      int64         // the largest size go-stt takes, 0 when it did not say
 	connected  bool          // there was a connection, so the request may have arrived
 	unsure     bool          // the message may be in the chat: a repeat can be a copy
 }
 
 func (e *callError) Error() string {
+	if e.reason != "" {
+		return fmt.Sprintf("%s: http %d %s", e.op, e.code, e.reason)
+	}
 	if e.kind == kindHTTP {
 		return fmt.Sprintf("%s: http %d", e.op, e.code)
 	}
@@ -49,6 +55,10 @@ func (e *callError) retryable() bool {
 	case kindTimeout, kindConnection, kindDecode, kindFile:
 		return true
 	case kindHTTP:
+		switch e.reason {
+		case "upload_stalled", "upload_in_progress":
+			return true
+		}
 		return e.code == http.StatusTooManyRequests || e.code >= 500
 	default:
 		return false
@@ -69,6 +79,8 @@ func transportError(op string, err error) *callError {
 	}
 	return &callError{op: op, kind: kind}
 }
+
+func (e *callError) fromTelegram() bool { return strings.HasPrefix(e.op, "telegram ") }
 
 func asCallError(err error) *callError {
 	var ce *callError

@@ -63,6 +63,7 @@ func (s *serviceRoute) polled() int {
 // The service ends while it recognises a recording and starts again on the same
 // directory. Every step waits for an event; the times are only there to end a hang.
 func TestServiceRestartUnderTheBot(t *testing.T) {
+	needsStreamedJobs(t)
 	if testing.Short() {
 		t.Skip("builds and starts the service")
 	}

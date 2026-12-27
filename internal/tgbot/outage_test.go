@@ -140,9 +140,6 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 			next.bot.timing.tgOutage = time.Minute
 			next.start()
 			next.settled()
-			if c.broken == "sendMessage" { // recognised once more
-				want = []string{"text job-2"}
-			}
 			if got := r.tg.visible(friend); !slices.Equal(got, want) {
 				t.Fatalf("visible after the next start = %q, want %q", got, want)
 			}

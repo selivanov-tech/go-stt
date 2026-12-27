@@ -35,7 +35,7 @@ func TestRecordingsAreTranscribed(t *testing.T) {
 				t.Fatalf("reply = %+v, want the corrected text as an answer to %d", got, id)
 			}
 			reqs := r.stt.submitted()
-			if len(reqs) != 1 || reqs[0]["correct"] != true || reqs[0]["language"] != "ru" || sentAudio(t, reqs[0]) != audioRaw {
+			if len(reqs) != 1 || reqs[0].correct != "true" || reqs[0].language != "ru" || reqs[0].audio != audioRaw {
 				t.Fatalf("job request = %+v", reqs)
 			}
 		})
@@ -157,12 +157,12 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 }
 
 func TestLostJobIsSentAgainOnce(t *testing.T) {
-	gone := func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
 	t.Run("second try works", func(t *testing.T) {
 		r := newRig(t, nil)
 		r.stt.status = func(w http.ResponseWriter, id string, _ int) {
 			if id == "job-1" {
-				gone(w)
+				r.stt.forget()
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			_, _ = w.Write([]byte(`{"status":"done","text":"a","corrected_text":"A.","correction":{"status":"done"}}`))
@@ -173,13 +173,13 @@ func TestLostJobIsSentAgainOnce(t *testing.T) {
 			t.Fatalf("reply = %q", got)
 		}
 		reqs := r.stt.submitted()
-		if len(reqs) != 2 || sentAudio(t, reqs[1]) != audioRaw {
+		if len(reqs) != 2 || reqs[1].audio != audioRaw {
 			t.Fatalf("%d submits, want 2 with the same audio", len(reqs))
 		}
 	})
 	t.Run("lost twice", func(t *testing.T) {
 		r := newRig(t, nil)
-		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { gone(w) }
+		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { r.stt.forget(); w.WriteHeader(http.StatusNotFound) }
 		r.tg.push(friend, voice())
 		r.start()
 		if got := r.oneReply().text(); got != textFailed {
@@ -249,8 +249,8 @@ func TestSTTTokenIsSentWithEveryRequest(t *testing.T) {
 			if got := r.oneReply().text(); got != "Fixed text." {
 				t.Fatalf("reply = %q", got)
 			}
-			// One submit, then three status requests: queued, running, done.
-			want := []string{"POST " + c.header, "GET " + c.header, "GET " + c.header, "GET " + c.header}
+			// A search, one submit, then three status requests: queued, running, done.
+			want := []string{"GET " + c.header, "POST " + c.header, "GET " + c.header, "GET " + c.header, "GET " + c.header}
 			if got := r.stt.seen(); !slices.Equal(got, want) {
 				t.Fatalf("requests = %q, want %q", got, want)
 			}
@@ -264,12 +264,15 @@ func TestSTTUnauthorizedIsNotRetried(t *testing.T) {
 		requests int
 		err      string
 	}{
+		"on search": {func(f *fakeSTT) {
+			f.find = func(w http.ResponseWriter) bool { unauthorized(w); return true }
+		}, 1, "stt find: http 401"},
 		"on submit": {func(f *fakeSTT) {
 			f.submit = func(w http.ResponseWriter, _ int) bool { unauthorized(w); return true }
-		}, 1, "stt submit: http 401"},
+		}, 2, "stt submit: http 401"},
 		"on status": {func(f *fakeSTT) {
 			f.status = func(w http.ResponseWriter, _ string, _ int) { unauthorized(w) }
-		}, 2, "stt job: http 401"},
+		}, 3, "stt job: http 401"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, withSTTToken)
@@ -649,6 +652,9 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 		})
 	}
 	for op, breakIt := range map[string]func(*fakeSTT){
+		"stt find": func(f *fakeSTT) {
+			f.find = func(w http.ResponseWriter) bool { hangUp(w); return true }
+		},
 		"stt submit": func(f *fakeSTT) {
 			f.submit = func(w http.ResponseWriter, _ int) bool { hangUp(w); return true }
 		},

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -19,13 +18,13 @@ type timing struct {
 	backoffMin   time.Duration // after a failed getUpdates, doubled up to backoffMax
 	backoffMax   time.Duration
 	retryBase    time.Duration   // between attempts of one Telegram call, doubled up to pauseMax
-	pauseMax     time.Duration   // the same for submitting a job, which starts at jobPoll
+	pauseMax     time.Duration   // the same for giving go-stt a recording, which starts at jobPoll
 	floodPause   time.Duration   // the most to wait before asking again, whatever a 429 says
 	tgOutage     time.Duration   // how long one download or one reply may take, failures included
 	unsurePauses []time.Duration // after a message that may have arrived; no more attempts than these and one
 	typingEvery  time.Duration   // Telegram shows "typing" for 5 s
 	pollPause    time.Duration   // between getUpdates calls while some work is unfinished
-	jobPoll      time.Duration   // between job status requests
+	jobPoll      time.Duration   // between job status requests; longer after a minute
 	sttOutage    time.Duration   // how long go-stt may be stopping, down or starting
 	confirmLimit time.Duration   // for one confirmation at shutdown
 	grace        time.Duration   // for clean-up messages after the drain time or a failed download
@@ -388,7 +387,7 @@ type result struct {
 	outcome    string
 	correction string
 	chars      int
-	bytes      int
+	bytes      int64
 	resent     bool
 	left       bool // cut off by the shutdown: no reply, the next start does it again
 	gaveUp     bool // Telegram did not give the recording in time
@@ -462,22 +461,17 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 		}
 	}()
 
-	audio, err := b.fetch(ctx, t.rec)
+	job, sent, err := b.recognise(ctx, t)
+	r.bytes, r.resent = sent.bytes, sent.again
 	if err != nil {
-		r = b.failure(ctx, err, result{})
-		if r.outcome == "failed" && isRetryable(err) {
-			r.gaveUp, r.left = true, b.leave(err)
-			if !r.left {
+		r = b.failure(ctx, err, r)
+		if ce := asCallError(err); ce != nil && ce.retryable() && !r.left {
+			r.left = b.leave(err)
+			if r.gaveUp = ce.fromTelegram(); r.gaveUp && !r.left {
 				b.log.Error("recording lost: Telegram did not give it in time", "n", t.n, "err", err)
 			}
 		}
 		return r
-	}
-	r.bytes = len(audio)
-	job, resent, err := b.recognise(ctx, jobRequest(audio, b.cfg.Language))
-	r.resent = resent
-	if err != nil {
-		return b.failure(ctx, err, r)
 	}
 
 	r.correction = knownCorrection(job.Correction.Status)
@@ -502,12 +496,16 @@ func (b *Bot) failure(ctx context.Context, err error, r result) result {
 	case ctx.Err() != nil:
 		r.left, r.outcome = true, "shutdown"
 	case ce != nil && ce.tooBig:
-		r.reply, r.outcome = tooBigText(b.cfg.MaxFile), "too_big"
+		limit := b.cfg.MaxFile
+		if ce.limit > 0 {
+			limit = min(limit, ce.limit)
+		}
+		r.reply, r.outcome = tooBigText(limit), "too_big"
 	case errors.Is(err, errBusy):
 		r.reply, r.outcome = textBusy, "busy"
 	case errors.Is(err, context.DeadlineExceeded):
 		r.reply, r.outcome = textTimeout, "timeout"
-	case ce != nil && strings.HasPrefix(ce.op, "stt ") && ce.code == http.StatusUnauthorized:
+	case ce != nil && !ce.fromTelegram() && ce.code == http.StatusUnauthorized:
 		// Not retried: a wrong token stays wrong until somebody changes the setting.
 		r.reply, r.outcome = textFailed, "stt_unauthorized"
 	default:
@@ -528,47 +526,92 @@ func knownCorrection(status string) string {
 	}
 }
 
-// fetch downloads the recording into memory.
-func (b *Bot) fetch(ctx context.Context, rec *media) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, b.timing.tgOutage)
-	defer cancel()
-	var audio []byte
-	err := b.retry(ctx, func() error {
-		s, err := b.tg.open(ctx, rec.FileID, b.cfg.MaxFile)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = s.Close() }()
-		audio, err = io.ReadAll(s)
-		return err
-	})
-	return audio, err
+// sending is what it took to give go-stt a recording.
+type sending struct {
+	bytes int64 // 0 when go-stt already had it
+	again bool  // go-stt lost the job and got the recording a second time
 }
 
-// recognise runs one job to its end. A job lost in a go-stt restart is sent again once.
-func (b *Bot) recognise(ctx context.Context, body []byte) (job sttJob, resent bool, err error) {
+// recognise runs one job to its end. A job go-stt has lost is sent again once.
+func (b *Bot) recognise(ctx context.Context, t *task) (job sttJob, sent sending, err error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.JobTimeout)
 	defer cancel()
+	req := newJobRequest(b.cfg.Token, t.m, t.rec, b.cfg.Language)
 	for {
-		job, err = b.runJob(ctx, body)
-		if errors.Is(err, errJobGone) && !resent {
-			resent = true
+		var id string
+		if id, err = b.place(ctx, t, req, &sent); err == nil {
+			job, err = b.wait(ctx, id)
+		}
+		if errors.Is(err, errJobGone) && !sent.again {
+			sent.again = true
 			continue
 		}
 		if err != nil && ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return job, resent, err
+		return job, sent, err
 	}
 }
 
-func (b *Bot) runJob(ctx context.Context, body []byte) (sttJob, error) {
-	id, err := b.submit(ctx, body)
-	if err != nil {
-		return sttJob{}, err
+// longAttempt is the most one attempt counts towards an outage: a longer one was busy
+// moving a large file.
+const longAttempt = 30 * time.Second
+
+// place gets the recording into a job and returns its id. It waits out a restart of
+// go-stt and a short failure of Telegram; go-stt knows the key, so no attempt can make a
+// second job.
+func (b *Bot) place(ctx context.Context, t *task, req jobRequest, sent *sending) (string, error) {
+	var lost time.Duration
+	pause := b.timing.jobPoll
+	for {
+		began := time.Now()
+		id, err := b.tryPlace(ctx, t, req, sent)
+		ce := asCallError(err)
+		if ce == nil || !ce.retryable() || ctx.Err() != nil {
+			return id, err
+		}
+		limit, longest := b.timing.sttOutage, b.timing.pauseMax
+		if ce.fromTelegram() {
+			limit, longest = b.timing.tgOutage, b.timing.floodPause
+		}
+		wait := max(pause, min(ce.retryAfter, longest))
+		if lost += min(time.Since(began), longAttempt) + wait; lost >= limit {
+			return "", err
+		}
+		if !sleep(ctx, wait) {
+			return "", ctx.Err()
+		}
+		pause = min(pause*2, b.timing.pauseMax)
 	}
-	lastAnswer := time.Now()
-	for sleep(ctx, b.timing.jobPoll) {
+}
+
+func (b *Bot) tryPlace(ctx context.Context, t *task, req jobRequest, sent *sending) (string, error) {
+	job, err := b.stt.find(ctx, req.key)
+	if !errors.Is(err, errJobGone) {
+		return job.ID, err
+	}
+	audio, err := b.tg.open(ctx, t.rec.FileID, b.cfg.MaxFile)
+	if err != nil {
+		return "", err
+	}
+	sent.bytes = audio.size
+	id, err := b.stt.create(ctx, req, audio)
+	// Another attempt reads the copy of the local server again, and so does the next start.
+	if ctx.Err() == nil && !isRetryable(err) && !audio.remove() {
+		b.log.Warn("recording not removed from the disk of the Bot API server", "n", t.n)
+	}
+	return id, err
+}
+
+// wait asks for the job until it ends.
+func (b *Bot) wait(ctx context.Context, id string) (sttJob, error) {
+	began := time.Now()
+	lastAnswer := began
+	pause := b.timing.jobPoll
+	for sleep(ctx, pause) {
+		if time.Since(began) > time.Minute { // a long recording: seconds do not matter
+			pause = 5 * b.timing.jobPoll
+		}
 		job, err := b.stt.job(ctx, id)
 		if err != nil {
 			if isRetryable(err) && time.Since(lastAnswer) < b.timing.sttOutage {
@@ -585,34 +628,6 @@ func (b *Bot) runJob(ctx context.Context, body []byte) (sttJob, error) {
 		}
 	}
 	return sttJob{}, ctx.Err()
-}
-
-// submit waits out a go-stt restart: a refused or broken connection, or the 503 it
-// answers while it stops. After any other error the job may already be in the queue.
-func (b *Bot) submit(ctx context.Context, body []byte) (string, error) {
-	var down time.Time // since when
-	pause := b.timing.jobPoll
-	for {
-		id, err := b.stt.submit(ctx, body)
-		ce := asCallError(err)
-		if ce == nil || (ce.kind != kindConnection && ce.code != http.StatusServiceUnavailable) {
-			return id, err
-		}
-		if down.IsZero() {
-			down = time.Now()
-		}
-		if time.Since(down) >= b.timing.sttOutage {
-			return "", err
-		}
-		wait := pause
-		if ce.retryAfter > 0 {
-			wait = min(max(ce.retryAfter, b.timing.jobPoll), b.timing.pauseMax)
-		}
-		if !sleep(ctx, wait) {
-			return "", ctx.Err()
-		}
-		pause = min(pause*2, b.timing.pauseMax)
-	}
 }
 
 // showStatus puts up the temporary message, in place of the queue message if there is

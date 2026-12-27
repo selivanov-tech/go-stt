@@ -3,9 +3,9 @@ package tgbot
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -283,19 +283,29 @@ func (f *fakeTelegram) replies() []apiCall {
 	return out
 }
 
+// upload is one POST /v1/jobs the fake go-stt got.
+type upload struct {
+	key, language, correct, contentType string
+	size                                int64
+	audio                               string // empty when it is refused, over 1 MB or cut off
+}
+
 // fakeSTT follows the API contract of go-stt.
 type fakeSTT struct {
 	*httptest.Server
-	mu       sync.Mutex
-	requests []map[string]any
-	polls    int
-	auth     []string                                // "METHOD Authorization" of every request, in order
-	submit   func(w http.ResponseWriter, n int) bool // may answer the n-th submit itself
-	status   func(w http.ResponseWriter, id string, n int)
+	mu      sync.Mutex
+	uploads []upload
+	jobs    map[string]string // key to job id
+	polls   int
+	auth    []string                                // "METHOD Authorization" of every request, in order
+	find    func(w http.ResponseWriter) bool        // may answer a search by key itself
+	submit  func(w http.ResponseWriter, n int) bool // may answer the n-th submit itself, before the audio
+	status  func(w http.ResponseWriter, id string, n int)
+	lose    func(w http.ResponseWriter, n int) bool // may keep back the answer to a job just made
 }
 
 func newFakeSTT(t *testing.T) *fakeSTT {
-	f := &fakeSTT{}
+	f := &fakeSTT{jobs: map[string]string{}}
 	f.status = answerJob(corrected("raw text", "Fixed text."))
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
@@ -303,24 +313,54 @@ func newFakeSTT(t *testing.T) *fakeSTT {
 }
 
 func (f *fakeSTT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Idempotency-Key")
 	f.mu.Lock()
 	f.auth = append(f.auth, r.Method+" "+strings.Join(r.Header.Values("Authorization"), ","))
+	known := f.jobs[key]
 	f.mu.Unlock()
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/jobs" {
-		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad json", http.StatusBadRequest)
-			return
+	if r.URL.Path == "/v1/jobs" && r.Method == http.MethodGet {
+		switch {
+		case f.find != nil && f.find(w):
+		case known == "":
+			http.Error(w, `{"error":"job not found"}`, http.StatusNotFound)
+		default:
+			_, _ = fmt.Fprintf(w, `{"job_id":%q,"status":"running"}`, known)
 		}
+		return
+	}
+	if r.URL.Path == "/v1/jobs" {
+		q := r.URL.Query()
 		f.mu.Lock()
-		f.requests = append(f.requests, req)
-		n := len(f.requests)
+		f.uploads = append(f.uploads, upload{key: key, language: q.Get("language"), correct: q.Get("correct"),
+			contentType: r.Header.Get("Content-Type"), size: r.ContentLength})
+		n := len(f.uploads)
 		f.mu.Unlock()
 		if f.submit != nil && f.submit(w, n) {
 			return
 		}
+		if known != "" {
+			_, _ = fmt.Fprintf(w, `{"job_id":%q,"status":"running"}`, known)
+			return
+		}
+		var head bytes.Buffer
+		if r.ContentLength <= 1<<20 {
+			_, _ = io.Copy(&head, r.Body)
+		} else if n, _ := io.Copy(io.Discard, r.Body); n != r.ContentLength {
+			return
+		}
+		if r.ContentLength < 0 || r.ContentLength <= 1<<20 && int64(head.Len()) != r.ContentLength {
+			return // cut off: no job
+		}
+		id := fmt.Sprintf("job-%d", n)
+		f.mu.Lock()
+		f.uploads[n-1].audio = head.String()
+		f.jobs[key] = id
+		f.mu.Unlock()
+		if f.lose != nil && f.lose(w, n) {
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = fmt.Fprintf(w, `{"job_id":"job-%d","status":"queued"}`, n)
+		_, _ = fmt.Fprintf(w, `{"job_id":%q,"status":"queued"}`, id)
 		return
 	}
 	id, ok := strings.CutPrefix(r.URL.Path, "/v1/jobs/")
@@ -332,20 +372,44 @@ func (f *fakeSTT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.polls++
 	n := f.polls
 	f.mu.Unlock()
-	f.status(w, id, n)
+	rec := &idWriter{ResponseWriter: w, id: id}
+	f.status(rec, id, n)
 }
 
-func (f *fakeSTT) submitted() []map[string]any {
+// idWriter adds the job id, which every answer of go-stt has, to the answers of a test.
+type idWriter struct {
+	http.ResponseWriter
+	id string
+}
+
+func (w *idWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *idWriter) Write(p []byte) (int, error) {
+	if rest, ok := bytes.CutPrefix(p, []byte("{")); ok {
+		_, err := fmt.Fprintf(w.ResponseWriter, `{"job_id":%q,%s`, w.id, rest)
+		return len(p), err
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// forget loses every job, as a restart without a durable store does.
+func (f *fakeSTT) forget() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]map[string]any(nil), f.requests...)
+	clear(f.jobs)
+}
+
+func (f *fakeSTT) submitted() []upload {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.uploads)
 }
 
 // seen returns the method and Authorization header of every request.
 func (f *fakeSTT) seen() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.auth...)
+	return slices.Clone(f.auth)
 }
 
 // unauthorized answers like go-stt, plus a token echo that must not reach the log.
@@ -376,7 +440,7 @@ func answerJob(job map[string]any) func(http.ResponseWriter, string, int) {
 
 // hangUp breaks the connection instead of answering.
 func hangUp(w http.ResponseWriter) {
-	if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+	if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
 		_ = c.Close()
 	}
 }
@@ -514,14 +578,4 @@ func (r *rig) statusGone() {
 
 func voice() map[string]any {
 	return map[string]any{"voice": map[string]any{"file_id": "f", "mime_type": "audio/ogg", "duration": 12, "file_size": len(audioRaw)}}
-}
-
-func sentAudio(t *testing.T, req map[string]any) string {
-	t.Helper()
-	s, _ := req["audio_base64"].(string)
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
