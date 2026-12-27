@@ -55,6 +55,8 @@ type Server struct {
 	gate      *limit.Gate
 	corrector *correct.Corrector
 
+	arriving sync.Map // ids of jobs with a key whose recording is on its way
+
 	tickets sync.Map       // job id → *limit.Ticket of a job that waits in the queue
 	work    *drain.Tracker // what a clean stop waits for
 	cut     context.Context
@@ -79,6 +81,9 @@ func NewServer(cfg config.Config, q queue.Queue, jobs store.Jobs, opts ...Option
 	}
 	if cfg.CorrectTimeout <= 0 {
 		cfg.CorrectTimeout = config.DefaultCorrectTimeout
+	}
+	if cfg.MaxUploadMB <= 0 {
+		cfg.MaxUploadMB = config.MaxInlineUploadMB
 	}
 	if cfg.CorrectParallel <= 0 {
 		cfg.CorrectParallel = config.DefaultCorrectParallel
@@ -119,7 +124,8 @@ func (s *Server) Routes() http.Handler {
 	v1 := http.NewServeMux()
 	v1.HandleFunc("GET /v1/engines", s.handleEngines)
 	v1.HandleFunc("POST /v1/transcribe", s.handleSync)
-	v1.HandleFunc("POST /v1/jobs", s.handleSubmit)
+	v1.HandleFunc("POST /v1/jobs", s.handleCreate)
+	v1.HandleFunc("GET /v1/jobs", s.handleFind)
 	v1.HandleFunc("GET /v1/jobs/{id}", s.handleJob)
 	mux.Handle("/v1/", s.authenticate(v1))
 	return mux
@@ -143,6 +149,15 @@ func (r transcribeRequest) hasAudio() bool {
 	return r.AudioURL != "" || r.AudioPath != "" || r.AudioBase64 != ""
 }
 
+func (r transcribeRequest) checkFields() error {
+	for name, value := range map[string]string{"engine": r.Engine, "model": r.Model, "language": r.Language} {
+		if len(value) > maxFieldBytes {
+			return fmt.Errorf("%s is longer than %d bytes", name, maxFieldBytes)
+		}
+	}
+	return nil
+}
+
 // decodeTranscribe reads the body to its end. The decoder stops at the closing brace,
 // and net/http would wait for the rest of an unfinished body before every answer.
 func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
@@ -157,10 +172,8 @@ func decodeTranscribe(body io.Reader) (transcribeRequest, error) {
 	case !req.hasAudio():
 		return req, errors.New("one of audio_path, audio_url, audio_base64 is required")
 	}
-	for name, value := range map[string]string{"engine": req.Engine, "model": req.Model, "language": req.Language} {
-		if len(value) > maxFieldBytes {
-			return req, fmt.Errorf("%s is longer than %d bytes", name, maxFieldBytes)
-		}
+	if err := req.checkFields(); err != nil {
+		return req, err
 	}
 	// A job record keeps both. The error leaves the value out: a URL can carry a signature.
 	if utf8.RuneCountInString(req.AudioURL) > maxURLChars {
@@ -284,7 +297,7 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority)
 	if !s.work.Enter() {
 		slog.Warn("request refused", append(origin(routeOf(p), consumerOf(r)), "reason", "stopping")...)
 		w.Header().Set("Retry-After", retryAfterSeconds)
-		refuseEarly(w, r, http.StatusServiceUnavailable, stoppingMessage)
+		refuseEarly(w, r, http.StatusServiceUnavailable, refuseStopping.body())
 		return transcribeRequest{}, nil, false
 	}
 	defer func() {
@@ -302,14 +315,22 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, p limit.Priority)
 	ticket, err := s.gate.Enter(p)
 	if err != nil {
 		slog.Warn("request refused", append(origin(routeOf(p), consumerOf(r)), "reason", "queue_full")...)
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		if expectsContinue(r) {
+			refuseEarly(w, r, refuseFull.status, refuseFull.body())
+			return transcribeRequest{}, nil, false
+		}
 		// Read the body to its end: a client still sending it could see a broken
 		// connection instead of the answer.
 		_, _ = io.Copy(io.Discard, body)
-		w.Header().Set("Retry-After", retryAfterSeconds)
-		writeError(w, http.StatusTooManyRequests, "too many requests waiting, try again later")
+		writeJSON(w, refuseFull.status, refuseFull.body())
 		return transcribeRequest{}, nil, false
 	}
 	req, err := decodeTranscribe(body)
+	if err == nil && req.AudioPath != "" && s.cfg.WorkerAudioDir != "" {
+		// The worker sees the recordings of every consumer there.
+		err = errors.New("audio_path is not accepted by this service")
+	}
 	if err != nil {
 		ticket.Leave()
 		writeError(w, http.StatusBadRequest, err.Error())

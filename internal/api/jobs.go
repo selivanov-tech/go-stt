@@ -61,6 +61,10 @@ func viewOf(j job.Job) jobView {
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 	j, err := s.jobs.Get(r.Context(), r.PathValue("id"))
+	s.answerJob(w, j, err)
+}
+
+func (s *Server) answerJob(w http.ResponseWriter, j job.Job, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "job not found")
@@ -79,19 +83,27 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.work.Leave()
-	j := job.Job{
-		ID:        newID(),
-		Status:    job.StatusQueued,
-		Params:    s.params(req),
-		Consumer:  consumerOf(r),
-		Audio:     job.Audio{URL: req.AudioURL, Path: req.AudioPath},
-		CreatedAt: time.Now(),
+	id, release, existing, problem := s.claim(r, req)
+	if problem != nil || existing != nil {
+		ticket.Leave()
+		if problem != nil {
+			if problem.retryAfter != "" {
+				w.Header().Set("Retry-After", problem.retryAfter)
+			}
+			writeJSON(w, problem.status, problem.body())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"job_id": existing.ID, "status": existing.Status})
+		return
 	}
+	defer release()
+	j := s.newJob(r, id, req)
+	j.Audio = job.Audio{URL: req.AudioURL, Path: req.AudioPath}
 	if req.AudioBase64 != "" {
 		j.Audio.Key, j.Audio.Size = j.ID, int64(len(req.AudioBase64))
 	}
 	// A client that leaves now must not stop the job halfway into the store.
-	if err := s.accept(context.WithoutCancel(r.Context()), j, req.AudioBase64, ticket); err != nil {
+	if err := s.accept(context.WithoutCancel(r.Context()), j, strings.NewReader(req.AudioBase64), ticket); err != nil {
 		ticket.Leave()
 		slog.Error("job not accepted", append(origin("job", j.Consumer), "err", err)...)
 		w.Header().Set("Retry-After", retryAfterSeconds)
@@ -101,15 +113,19 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": j.ID, "status": job.StatusQueued})
 }
 
+func (s *Server) newJob(r *http.Request, id string, req transcribeRequest) job.Job {
+	return job.Job{ID: id, Status: job.StatusQueued, Params: s.params(req), Consumer: consumerOf(r), CreatedAt: time.Now()}
+}
+
 // accept stores the audio, then the job, then queues it. After an error nothing of the
 // job is left; after nil the ticket belongs to the job.
-func (s *Server) accept(ctx context.Context, j job.Job, audio string, ticket *limit.Ticket) error {
+func (s *Server) accept(ctx context.Context, j job.Job, audio io.Reader, ticket *limit.Ticket) error {
 	undo := func() {
 		_ = s.jobs.Delete(ctx, j.ID)
 		s.deleteAudio(ctx, j.Audio.Key)
 	}
 	if j.Audio.Key != "" {
-		if err := s.audio.Put(ctx, j.Audio.Key, strings.NewReader(audio), int64(len(audio))); err != nil {
+		if err := s.audio.Put(ctx, j.Audio.Key, audio, j.Audio.Size); err != nil {
 			undo()
 			return err
 		}

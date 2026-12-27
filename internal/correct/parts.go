@@ -1,6 +1,7 @@
 package correct
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"sync"
@@ -234,7 +235,7 @@ func (c *Corrector) Outcome(parts []Part, took time.Duration) Outcome {
 			texts[i] = p.Raw
 			failed++
 			if out.Failure == "" {
-				out.Failure = p.Failure
+				out.Failure = cmp.Or(p.Failure, "canceled")
 			}
 		}
 		out.Info.CostUSD = add(out.Info.CostUSD, p.CostUSD)
