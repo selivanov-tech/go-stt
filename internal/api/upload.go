@@ -316,5 +316,5 @@ func (s *Server) handleFind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, refuseUploads.status, refuseUploads.body())
 		return
 	}
-	s.answerJob(w, j, err)
+	s.answerJob(w, r, j, err)
 }

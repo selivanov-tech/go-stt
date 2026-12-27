@@ -78,10 +78,15 @@ func viewOf(j job.Job) jobView {
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 	j, err := s.jobs.Get(r.Context(), r.PathValue("id"))
-	s.answerJob(w, j, err)
+	s.answerJob(w, r, j, err)
 }
 
-func (s *Server) answerJob(w http.ResponseWriter, j job.Job, err error) {
+// answerJob is the only way of a job to a client. With tokens a job belongs to the consumer
+// that made it; for the others it does not exist.
+func (s *Server) answerJob(w http.ResponseWriter, r *http.Request, j job.Job, err error) {
+	if err == nil && s.cfg.Tokens.Len() > 0 && j.Consumer != consumerOf(r) {
+		err = store.ErrNotFound
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "job not found")

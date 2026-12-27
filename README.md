@@ -100,7 +100,7 @@ curl -X POST "127.0.0.1:8080/v1/jobs?language=ru&correct=true" -H 'Content-Type:
 
 - **Request.** `Content-Type` is `audio/*`, `video/*` (the sound track counts), `application/ogg` or `application/octet-stream`; any other type, or none, means JSON. `language`, `correct`, `engine` and `model` go into the query. `Content-Length` is required, up to `STT_MAX_UPLOAD_MB`. The body goes to the store as it arrives and is never held in memory.
 - **Refusals come before the body.** A client that sends `Expect: 100-continue` learns of them without sending a byte.
-- **One recording, one job.** `Idempotency-Key` is 16 to 128 of `A-Z`, `a-z`, `0-9`, `_` and `-`. The same key of the same consumer gives the same job (`200` instead of `202`) as long as the job is kept, also after a restart. `GET /v1/jobs` with the key answers like `GET /v1/jobs/{id}`, so a client that lost the id does not have to send the recording again. The service keeps only a hash.
+- **One recording, one job.** `Idempotency-Key` is 16 to 128 of `A-Z`, `a-z`, `0-9`, `_` and `-`. The same key of the same consumer gives the same job (`200` instead of `202`) as long as the job is kept, also after a restart. `GET /v1/jobs` with the key answers like `GET /v1/jobs/{id}`, so a client that lost the id does not have to send the recording again. The service keeps only a hash. Make the key impossible to guess, for example 32 random bytes in hex: the id of the job is computed from it.
 
 | Code | `error_code` | Meaning |
 |---|---|---|
@@ -173,7 +173,7 @@ With tokens set, every `/v1/*` path needs one. A missing or wrong token gets `40
 
 A name is 1 to 32 of `a-z`, `0-9` and `-`. A token is 32 characters or longer: letters, digits, `-._~+/`, and `=` only at the end. The service refuses to start when an entry breaks these rules, a name or a token repeats, both variables are set, the file cannot be read or is empty, or `STT_ADDR` is not a loopback address (`127.0.0.0/8`, `::1`, `localhost`) and there are no tokens. Tokens are read at start: to change one, restart the service. The user the service runs as must be able to read the file; in the image that is uid 65532, not root.
 
-The log names the consumer of each request (`consumer=bot`), never the token. Jobs are not tied to a consumer: anyone with a valid token who knows a job id can read that job.
+The log names the consumer of each request (`consumer=bot`), never the token. A job belongs to the consumer that made it: for the others it does not exist (`404`). Without tokens everybody can read every job.
 
 ### Limits
 
