@@ -2,6 +2,7 @@ package tgbot
 
 import (
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -52,6 +53,16 @@ func TestButtonSendsTheTextAsAMessage(t *testing.T) {
 			}
 			r.noLeaks()
 		})
+	}
+}
+
+func TestBotAsksForButtonPresses(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.waitFor("a poll", func() bool { return len(r.tg.made("getUpdates")) > 0 })
+	got := r.tg.made("getUpdates")[0].params["allowed_updates"]
+	if want := []any{"message", "callback_query"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("allowed_updates = %v, want %v", got, want)
 	}
 }
 

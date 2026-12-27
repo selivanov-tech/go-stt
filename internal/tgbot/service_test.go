@@ -23,12 +23,6 @@ import (
 // The tests below run the bot against the real service: cmd/server as a process of its
 // own, with authentication on. Only its worker, the LLM and Telegram are fakes.
 
-// needsStreamedJobs: the service of this branch does not take a recording as a stream yet.
-func needsStreamedJobs(t *testing.T) {
-	t.Helper()
-	t.Skip("needs POST /v1/jobs with the recording as its body")
-}
-
 func buildService(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "go-stt")
@@ -98,7 +92,6 @@ func newServiceToken(t *testing.T) string { // what "openssl rand -hex 32" print
 }
 
 func TestWithTheRealService(t *testing.T) {
-	needsStreamedJobs(t)
 	if testing.Short() {
 		t.Skip("builds and starts the service")
 	}
