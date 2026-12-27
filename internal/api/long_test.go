@@ -8,7 +8,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -39,6 +41,7 @@ type windowCall struct {
 type windowWorker struct {
 	lengths map[string]float64
 	before  func(c windowCall) (status int) // called when a request arrives; 0: go on
+	folder  string                          // of the recordings; when set, a missing one is 404
 
 	mu      sync.Mutex
 	calls   []windowCall
@@ -141,6 +144,11 @@ func (f *windowWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hangUp()
 		return
 	default:
+	}
+	if f.folder != "" {
+		if _, err := os.Stat(filepath.Join(f.folder, path.Base(req.Path))); err != nil {
+			status = http.StatusNotFound
+		}
 	}
 	if status != 0 {
 		w.WriteHeader(status)
@@ -300,8 +308,8 @@ func TestShortRecordingIsOneCall(t *testing.T) {
 	}
 }
 
-// mortal is a store of a process that dies after a number of writes: nothing it does later
-// reaches the disk.
+// mortal is a store of a process that dies after a number of writes and deletions: nothing
+// it does later reaches the disk.
 type mortal struct {
 	left atomic.Int64
 	died chan struct{}
@@ -341,7 +349,9 @@ func (m mortalAudio) Delete(ctx context.Context, key string) error {
 	if !m.alive() {
 		return errDead
 	}
-	return m.Audio.Delete(ctx, key)
+	err := m.Audio.Delete(ctx, key)
+	m.wrote()
+	return err
 }
 
 // The process dies after every single state it writes: before and after each window, the
@@ -361,6 +371,7 @@ func TestLongRecordingSurvivesDeathAtEveryPoint(t *testing.T) {
 		var llm atomic.Int32
 		workerURL, llmURL := serve(t, f.ServeHTTP), serve(t, upperLLM(&llm, nil))
 		path := t.TempDir() + "/data"
+		f.folder = path + "/audio"
 		b := openShared(t, path)
 		m := &mortal{died: make(chan struct{})}
 		m.left.Store(point)
@@ -415,6 +426,49 @@ func TestLongRecordingSurvivesDeathAtEveryPoint(t *testing.T) {
 		t.Errorf("only %d points of death", points)
 	}
 	t.Logf("%d points of death", points)
+}
+
+// The process dies under the third part of the correction: the first two are not sent to
+// the model again.
+func TestCorrectedPartsSurviveDeath(t *testing.T) {
+	path := t.TempDir() + "/data"
+	f := newWindowWorker(map[string]float64{"long": 1500})
+	worker := serve(t, f.ServeHTTP)
+	b := openShared(t, path)
+	m := &mortal{died: make(chan struct{})}
+	m.left.Store(1 << 30)
+	b.Jobs, b.Audio = mortalJobs{b.Jobs, m}, mortalAudio{b.Audio, m}
+	var calls atomic.Int32
+	upper := upperLLM(&calls, nil)
+	third := make(chan struct{})
+	llm := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Load() == 2 {
+			calls.Add(1)
+			m.left.Store(0)
+			close(third)
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
+		upper(w, r)
+	})
+	cfg := longConfig()
+	cfg.CorrectParallel = 1
+	s := startOn(t, cfg, b, worker, llm)
+	id := submitLong(t, s.URL, "long", "&correct=true")
+	<-third
+	s.stop()
+	windows := len(f.calls)
+	s = startOn(t, cfg, openShared(t, path), worker, llm)
+	out := waitJob(t, s.URL, id)
+	info, _ := out["correction"].(map[string]any)
+	parts, _ := info["parts_total"].(float64)
+	if out["corrected_text"] != strings.ToUpper(spokenText(1500)) || info["status"] != "done" || parts < 4 {
+		t.Fatalf("correction = %v", info)
+	}
+	if float64(calls.Load()) != parts+1 || len(f.calls) != windows {
+		t.Errorf("%d calls for %v parts, %d windows again; want one call and no window repeated", calls.Load(), parts, len(f.calls)-windows)
+	}
 }
 
 // One recording kills the worker each time. Its neighbours lose their window once and are
