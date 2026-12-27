@@ -20,6 +20,16 @@ type PythonEngine struct {
 	client   *http.Client
 }
 
+// workerTransport opens a connection for every call. The worker closes an idle one after
+// a few seconds; a call sent at that moment would fail, and net/http does not repeat a
+// POST. It is separate from http.DefaultTransport, where other requests to the worker
+// leave their connections.
+var workerTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DisableKeepAlives = true
+	return t
+}()
+
 // WorkerError is an answer of the worker other than 200.
 type WorkerError struct {
 	Code int
@@ -36,7 +46,7 @@ func NewPythonEngine(pyEngine, baseURL, model string, timeout time.Duration) *Py
 		name:     "python:" + pyEngine,
 		baseURL:  baseURL,
 		model:    model,
-		client:   &http.Client{Timeout: timeout},
+		client:   &http.Client{Transport: workerTransport, Timeout: timeout},
 	}
 }
 
