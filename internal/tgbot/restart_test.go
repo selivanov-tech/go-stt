@@ -122,7 +122,7 @@ func TestBusyWorkersDoNotHoldBackOtherAnswers(t *testing.T) {
 	r.noLeaks()
 }
 
-func TestRepliesOfOneChatDoNotInterleave(t *testing.T) {
+func TestRepliesOfOneChatKeepTheOrder(t *testing.T) {
 	r := newRig(t, nil)
 	r.stt.status = func(w http.ResponseWriter, id string, _ int) {
 		word := map[string]string{"job-1": "alpha ", "job-2": "bravo "}[id]
@@ -135,11 +135,11 @@ func TestRepliesOfOneChatDoNotInterleave(t *testing.T) {
 	for _, c := range r.tg.replies() {
 		order = append(order, c.text()[:5])
 	}
-	if want := []string{"alpha", "alpha", "alpha", "bravo", "bravo", "bravo"}; !slices.Equal(order, want) {
+	if want := []string{"alpha", "bravo"}; !slices.Equal(order, want) {
 		t.Fatalf("order = %v, want %v", order, want)
 	}
 	if len(r.answersTo(first)) != 1 || len(r.answersTo(second)) != 1 {
-		t.Fatal("the first part of each reply must answer its recording")
+		t.Fatal("each reply must answer its recording")
 	}
 }
 
@@ -252,7 +252,6 @@ func TestCleanStopFinishesAcceptedRecordings(t *testing.T) {
 
 func TestCleanStopLeavesTheRestForTheNextStart(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Workers = 1 })
-	r.bot.timing.grace = 5 * time.Second // the temporary messages must go within it
 	g := gate(r.stt)
 	done := r.tg.push(friend, voice())
 	running, waiting := r.tg.push(friend, voice()), r.tg.push(friend, voice())
@@ -300,7 +299,7 @@ func TestBotProcess(t *testing.T) {
 	}
 	cfg := Config{
 		Token: NewSecret(testToken), AllowedChats: []int64{friend, friend2}, STTURL: os.Getenv("TGBOT_TEST_STT"),
-		Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
+		MaxFile: testMaxFile, Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
 	}
 	bot := newBot(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), telegram)
 	bot.timing = testTiming()
@@ -313,7 +312,6 @@ func TestBotProcess(t *testing.T) {
 
 func TestHardStopLosesNothing(t *testing.T) {
 	r := newRig(t, nil)
-	r.patience = 30 * time.Second
 	g := gate(r.stt)
 	startProcess := func() (*exec.Cmd, *syncBuffer) {
 		cmd := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=^TestBotProcess$")

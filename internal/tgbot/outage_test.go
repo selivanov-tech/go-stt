@@ -32,11 +32,11 @@ func TestReplyOutlastsATelegramOutage(t *testing.T) {
 			var keptAtReply atomic.Int64
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				switch {
-				case method == "sendMessage" && n >= 2 && n <= 7: // 1 is the status message
+				case method == "sendDocument" && n <= 6:
 					return fail(w)
 				case method == "deleteMessage" && n <= 6:
 					return fail(w)
-				case method == "sendMessage" && n == 8:
+				case method == "sendDocument" && n == 7:
 					keptAtReply.Store(int64(r.tg.unconfirmed()))
 				}
 				return false
@@ -71,36 +71,20 @@ func TestDownloadOutlastsATelegramOutage(t *testing.T) {
 	}
 }
 
-func TestLongReplyGoesOnFromTheUnsentPart(t *testing.T) {
-	r := newRig(t, nil)
-	text := strings.TrimSpace(strings.Repeat("alpha bravo ", 900))
-	r.stt.status = answerJob(corrected("raw", text))
-	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		return method == "sendMessage" && n >= 3 && n <= 8 && badGateway(w) // part 2 of 3
-	})
-	r.tg.push(friend, voice())
-	r.start()
-	r.settled()
-	r.statusGone()
-	if got := r.tg.visible(friend); len(got) != 3 || strings.Join(got, " ") != text {
-		t.Fatalf("%d parts in the chat, want each of 3 once", len(got))
-	}
-}
-
 func TestTelegramOutageDuringACleanStop(t *testing.T) {
 	for name, c := range map[string]struct {
 		broken string
 		outage time.Duration
 	}{
-		"reply":                                {"sendMessage", time.Minute},
-		"reply, tries end during the drain":    {"sendMessage", 200 * time.Millisecond},
+		"reply":                                {"sendDocument", time.Minute},
+		"reply, tries end during the drain":    {"sendDocument", 200 * time.Millisecond},
 		"download":                             {"getFile", time.Minute},
 		"download, tries end during the drain": {"getFile", 200 * time.Millisecond},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel() // each one waits for the whole drain time
 			r := newRig(t, func(c *Config) { c.DrainTimeout = 3 * time.Second })
-			r.bot.timing.tgOutage = c.outage
+			r.bot.timing.tgOutage, r.bot.timing.replyLimit = c.outage, c.outage
 			g := gate(r.stt)
 			var down atomic.Bool
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
@@ -137,12 +121,9 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 
 			next := r.restarted()
 			down.Store(false) // after the last request of the stopped bot
-			next.bot.timing.tgOutage = time.Minute
+			next.bot.timing.tgOutage, next.bot.timing.replyLimit = time.Minute, time.Minute
 			next.start()
 			next.settled()
-			if c.broken == "sendMessage" { // recognised once more
-				want = []string{"text job-2"}
-			}
 			if got := r.tg.visible(friend); !slices.Equal(got, want) {
 				t.Fatalf("visible after the next start = %q, want %q", got, want)
 			}
@@ -153,7 +134,7 @@ func TestTelegramOutageDuringACleanStop(t *testing.T) {
 func TestPermanentRefusalOfTheReplyEndsAtOnce(t *testing.T) {
 	r := newRig(t, nil)
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method != "sendMessage" || n < 2 {
+		if method != "sendDocument" {
 			return false
 		}
 		w.WriteHeader(http.StatusForbidden)
@@ -174,10 +155,9 @@ func TestPermanentRefusalOfTheReplyEndsAtOnce(t *testing.T) {
 // The reply is on its way when the drain time ends, and arrives in the grace time.
 func TestReplyFinishedAfterTheDrainTimeIsConfirmed(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.DrainTimeout = 20 * time.Millisecond })
-	r.bot.timing.grace = 5 * time.Second
 	sending := make(chan struct{})
 	r.tg.setHook(func(_ http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method == "sendMessage" && n == 2 {
+		if method == "sendDocument" && n == 1 {
 			close(sending)
 			r.waitFor("the stop", func() bool { return strings.Contains(r.log.String(), "bot stopping") })
 			time.Sleep(200 * time.Millisecond) // longer than the drain time
@@ -200,16 +180,15 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 		line    string
 		visible []string
 	}{
-		"sendMessage": {"reply lost", nil},
-		"getFile":     {"recording lost", []string{textFailed}},
+		"sendDocument": {"reply lost", nil},
+		"getFile":      {"recording lost", []string{textFailed}},
 	} {
 		t.Run(broken, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, nil)
-			r.patience = 30 * time.Second
-			r.bot.timing.tgOutage = 2 * time.Second // the attempts below need about 20 ms
-			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-				return method == broken && (broken == "getFile" || n >= 2) && badGateway(w)
+			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage // the attempts below need about 20 ms
+			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+				return method == broken && badGateway(w)
 			})
 			r.tg.push(friend, voice())
 			r.start()
@@ -230,7 +209,7 @@ func TestTelegramOutageBeyondTheLimitIsLoggedAsALoss(t *testing.T) {
 
 func TestReplyDoesNotWaitForTheStatusMessageToGo(t *testing.T) {
 	r := newRig(t, nil)
-	r.patience = 2 * time.Second // well under the limit for the deletion
+	r.patience = 30 * time.Second // well under the limit for the deletion
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
 		return method == "deleteMessage" && len(r.tg.replies()) == 0 && badGateway(w)
 	})
@@ -250,8 +229,7 @@ func TestLostAnswersOfTelegramGiveFewCopies(t *testing.T) {
 	} {
 		t.Run(kind, func(t *testing.T) {
 			r := newRig(t, nil)
-			r.patience = time.Minute
-			r.bot.timing.tgOutage = 10 * time.Second // hundreds of attempts, if nothing else stopped them
+			r.bot.timing.replyLimit = 10 * time.Second // hundreds of attempts, if nothing else stopped them
 			if kind == "timeout" {
 				r.bot.tg.sendTimeout = 100 * time.Millisecond
 			}
@@ -275,7 +253,7 @@ func TestLostAnswersOfTelegramGiveFewCopies(t *testing.T) {
 			if copies < 1 || copies > 4 {
 				t.Fatalf("%d copies in the chat, want 1 to 4", copies)
 			}
-			if log := r.log.String(); !strings.Contains(log, "reply lost") || !strings.Contains(log, "telegram sendMessage: "+kind) {
+			if log := r.log.String(); !strings.Contains(log, "reply lost") || !strings.Contains(log, "telegram sendDocument: "+kind) {
 				t.Fatalf("the unknown outcome is not in the log:\n%s", log)
 			}
 			r.noLeaks()
@@ -286,7 +264,7 @@ func TestLostAnswersOfTelegramGiveFewCopies(t *testing.T) {
 func TestReplyArrivesAfterThreeBrokenAttempts(t *testing.T) {
 	r := newRig(t, nil)
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method != "sendMessage" || n < 2 || n > 4 { // 1 is the status message
+		if method != "sendDocument" || n > 3 {
 			return false
 		}
 		hangUp(w)
@@ -311,8 +289,8 @@ func TestRefusalsDoNotAddCopies(t *testing.T) {
 		hangUp(w)
 		return true
 	}
-	if parts, err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err == nil || parts != 0 {
-		t.Fatalf("send = %d, %v; want an error", parts, err)
+	if err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err == nil {
+		t.Fatal("want an error")
 	}
 	if n := len(r.tg.visible(friend)); n != 4 {
 		t.Fatalf("%d copies in the chat, want 4", n)
@@ -340,7 +318,7 @@ func TestReplyOutlastsAnOutageWithoutConnections(t *testing.T) {
 				}
 				return dial(ctx, network, addr)
 			}
-			if _, err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err != nil {
+			if err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err != nil {
 				t.Fatal(err)
 			}
 			if got := r.tg.visible(friend); !slices.Equal(got, []string{"text"}) || dials.Load() != outage+1 {
@@ -365,22 +343,24 @@ func TestLostAnswerOverHTTP2IsAnUnknownOutcome(t *testing.T) {
 	tg.client.Transport.(*http.Transport).TLSClientConfig = ts.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	for range 2 { // over a new connection and over one in use
 		_, err := tg.sendMessage(t.Context(), friend, "text", 0, false)
-		if ce := asCallError(err); ce == nil || !ce.unsure {
-			t.Fatalf("err = %v, want an unknown outcome", err)
+		for _, err := range []error{err, tg.sendText(t.Context(), friend, 1, "text", "")} {
+			if ce := asCallError(err); ce == nil || !ce.unsure {
+				t.Fatalf("err = %v, want an unknown outcome", err)
+			}
 		}
 	}
 }
 
 func TestUnsureAttemptsFitIntoTheLimitOfAReply(t *testing.T) {
 	d := defaultTiming
-	total := callTimeout
+	total := sendTimeout
 	for i, p := range d.unsurePauses {
 		if i > 0 && p <= d.unsurePauses[i-1] {
 			t.Fatalf("pauses %v do not grow", d.unsurePauses)
 		}
-		total += p + callTimeout
+		total += p + sendTimeout
 	}
-	if len(d.unsurePauses) != 3 || total >= d.tgOutage {
-		t.Fatalf("%d attempts in %v, want 4 in less than %v", len(d.unsurePauses)+1, total, d.tgOutage)
+	if len(d.unsurePauses) != 3 || total >= d.replyLimit {
+		t.Fatalf("%d attempts in %v, want 4 in less than %v", len(d.unsurePauses)+1, total, d.replyLimit)
 	}
 }

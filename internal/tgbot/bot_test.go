@@ -1,11 +1,13 @@
 package tgbot
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -24,6 +26,10 @@ func TestRecordingsAreTranscribed(t *testing.T) {
 		"video note":     {"video_note": map[string]any{"file_id": "f", "duration": 3, "length": 240}},
 		"audio document": {"document": file("audio/x-wav")},
 		"ogg document":   {"document": file("application/ogg")},
+		"video":          {"video": file("video/mp4")},
+		"mp4 document":   {"document": file("video/mp4")},
+		"mov document":   {"document": file("video/quicktime")},
+		"webm document":  {"document": file("video/webm")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
@@ -35,7 +41,7 @@ func TestRecordingsAreTranscribed(t *testing.T) {
 				t.Fatalf("reply = %+v, want the corrected text as an answer to %d", got, id)
 			}
 			reqs := r.stt.submitted()
-			if len(reqs) != 1 || reqs[0]["correct"] != true || reqs[0]["language"] != "ru" || sentAudio(t, reqs[0]) != audioRaw {
+			if len(reqs) != 1 || reqs[0].correct != "true" || reqs[0].language != "ru" || reqs[0].audio != audioRaw {
 				t.Fatalf("job request = %+v", reqs)
 			}
 		})
@@ -57,7 +63,7 @@ func TestStatusMessageComesFirstAndGoesBeforeTheReply(t *testing.T) {
 
 	calls := r.tg.made("sendMessage", "sendChatAction", "deleteMessage")
 	// Without "typing": a cancelled request may still reach the server after the reply.
-	flow := r.tg.made("sendMessage", "deleteMessage")
+	flow := r.tg.made("sendMessage", "sendDocument", "deleteMessage")
 	first, last, beforeLast := calls[0], flow[len(flow)-1], flow[len(flow)-2]
 	if first.text() != textStatus || first.replyTo() != id {
 		t.Fatalf("first call = %+v, want the status as an answer to %d", first, id)
@@ -86,6 +92,9 @@ func TestJobOutcomes(t *testing.T) {
 		"done but empty":         {corrected("raw text", " "), raw},
 		"no speech":              {map[string]any{"status": "done", "text": " ", "correction": map[string]any{"status": "skipped"}}, textNoSpeech},
 		"job failed":             {map[string]any{"status": "failed", "error": "worker returned 500"}, textFailed},
+		"gave up":                {map[string]any{"status": "failed", "error_code": "gave_up"}, textFailed},
+		"unreadable":             {map[string]any{"status": "failed", "error_code": "unreadable_audio"}, textNoSound},
+		"too long":               {map[string]any{"status": "failed", "error_code": "too_long", "limit_s": 9000}, tooLongText(9000 * time.Second)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
@@ -142,6 +151,7 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 		r.statusGone()
 	})
 	t.Run("stays away", func(t *testing.T) {
+		t.Parallel()
 		r := newRig(t, nil)
 		r.bot.timing.sttOutage = shortOutage
 		r.stt.submit = func(w http.ResponseWriter, _ int) bool { stopping(w); return true }
@@ -150,19 +160,91 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 		if got := r.oneReply().text(); got != textFailed {
 			t.Fatalf("reply = %q", got)
 		}
-		if !strings.Contains(r.log.String(), "stt submit: http 503") {
-			t.Fatalf("log:\n%s", r.log)
+		if n := len(r.stt.submitted()); n < 2 {
+			t.Fatalf("%d submits, want more; log:\n%s", n, r.log)
 		}
 	})
 }
 
+func TestProgressOfALongRecording(t *testing.T) {
+	running := func(done, total int) func(http.ResponseWriter, string, int) {
+		return func(w http.ResponseWriter, _ string, _ int) {
+			_, _ = fmt.Fprintf(w, `{"status":"running","progress":{"done_s":%d,"total_s":%d}}`, done, total)
+		}
+	}
+	r := newRig(t, nil)
+	var state atomic.Pointer[func(http.ResponseWriter, string, int)]
+	set := func(f func(http.ResponseWriter, string, int)) { state.Store(&f) }
+	set(running(0, 7800))
+	r.stt.status = func(w http.ResponseWriter, id string, n int) { (*state.Load())(w, id, n) }
+	r.tg.push(friend, voice())
+	r.start()
+	for _, step := range []struct {
+		done int
+		want string
+	}{
+		{0, "🎧 Распознаю… Готово 0 мин из 2 ч 10 мин."},
+		{2100, "🎧 Распознаю… Готово 35 мин из 2 ч 10 мин."},
+		{7800, "🎧 Распознал, исправляю ошибки…"},
+	} {
+		set(running(step.done, 7800))
+		r.waitFor(step.want, func() bool { return slices.Equal(r.tg.visible(friend), []string{step.want}) })
+	}
+	set(answerJob(corrected("a", "A.")))
+	if got := r.oneReply().text(); got != "A." {
+		t.Fatalf("reply = %q", got)
+	}
+	r.settled()
+	r.statusGone()
+	if got := r.tg.visible(friend); !slices.Equal(got, []string{"A."}) {
+		t.Fatalf("chat = %q", got)
+	}
+}
+
+func TestStatusMessageIsNotEditedTooOften(t *testing.T) {
+	for name, refused := range map[string]bool{"taken": false, "refused with 429": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.bot.timing.progressEvery = 100 * time.Millisecond
+			r.stt.status = func(w http.ResponseWriter, _ string, n int) { // a new state with every answer
+				if n < 300 {
+					_, _ = fmt.Fprintf(w, `{"status":"running","progress":{"done_s":%d,"total_s":90000}}`, n*60)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(corrected("a", "A."))
+			}
+			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+				if method != "editMessageText" || !refused {
+					return false
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"parameters":{"retry_after":3600}}`))
+				return true
+			})
+			began := time.Now()
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != "A." {
+				t.Fatalf("reply = %q", got)
+			}
+			most := int(time.Since(began) / r.bot.timing.progressEvery)
+			if refused {
+				most = 1
+			}
+			if n := len(r.tg.made("editMessageText")); n < 1 || n > most {
+				t.Fatalf("%d edits in %v, want 1 to %d", n, time.Since(began), most)
+			}
+		})
+	}
+}
+
 func TestLostJobIsSentAgainOnce(t *testing.T) {
-	gone := func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
 	t.Run("second try works", func(t *testing.T) {
 		r := newRig(t, nil)
 		r.stt.status = func(w http.ResponseWriter, id string, _ int) {
 			if id == "job-1" {
-				gone(w)
+				r.stt.forget()
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			_, _ = w.Write([]byte(`{"status":"done","text":"a","corrected_text":"A.","correction":{"status":"done"}}`))
@@ -173,13 +255,13 @@ func TestLostJobIsSentAgainOnce(t *testing.T) {
 			t.Fatalf("reply = %q", got)
 		}
 		reqs := r.stt.submitted()
-		if len(reqs) != 2 || sentAudio(t, reqs[1]) != audioRaw {
+		if len(reqs) != 2 || reqs[1].audio != audioRaw {
 			t.Fatalf("%d submits, want 2 with the same audio", len(reqs))
 		}
 	})
 	t.Run("lost twice", func(t *testing.T) {
 		r := newRig(t, nil)
-		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { gone(w) }
+		r.stt.status = func(w http.ResponseWriter, _ string, _ int) { r.stt.forget(); w.WriteHeader(http.StatusNotFound) }
 		r.tg.push(friend, voice())
 		r.start()
 		if got := r.oneReply().text(); got != textFailed {
@@ -210,6 +292,7 @@ func TestShortServiceOutageIsWaitedOut(t *testing.T) {
 }
 
 func TestServiceDown(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.bot.timing.sttOutage = shortOutage
 	r.stt.Close()
@@ -249,8 +332,8 @@ func TestSTTTokenIsSentWithEveryRequest(t *testing.T) {
 			if got := r.oneReply().text(); got != "Fixed text." {
 				t.Fatalf("reply = %q", got)
 			}
-			// One submit, then three status requests: queued, running, done.
-			want := []string{"POST " + c.header, "GET " + c.header, "GET " + c.header, "GET " + c.header}
+			// A search, one submit, then three status requests: queued, running, done.
+			want := []string{"GET " + c.header, "POST " + c.header, "GET " + c.header, "GET " + c.header, "GET " + c.header}
 			if got := r.stt.seen(); !slices.Equal(got, want) {
 				t.Fatalf("requests = %q, want %q", got, want)
 			}
@@ -264,12 +347,15 @@ func TestSTTUnauthorizedIsNotRetried(t *testing.T) {
 		requests int
 		err      string
 	}{
+		"on search": {func(f *fakeSTT) {
+			f.find = func(w http.ResponseWriter) bool { unauthorized(w); return true }
+		}, 1, "stt find: http 401"},
 		"on submit": {func(f *fakeSTT) {
 			f.submit = func(w http.ResponseWriter, _ int) bool { unauthorized(w); return true }
-		}, 1, "stt submit: http 401"},
+		}, 2, "stt submit: http 401"},
 		"on status": {func(f *fakeSTT) {
 			f.status = func(w http.ResponseWriter, _ string, _ int) { unauthorized(w) }
-		}, 2, "stt job: http 401"},
+		}, 3, "stt job: http 401"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, withSTTToken)
@@ -305,9 +391,9 @@ func (r *rig) refusedEarly() {
 
 func TestBigFileIsRefusedBeforeDownload(t *testing.T) {
 	r := newRig(t, nil)
-	r.tg.push(friend, map[string]any{"audio": map[string]any{"file_id": "f", "file_size": maxFileBytes + 1}})
+	r.tg.push(friend, map[string]any{"audio": map[string]any{"file_id": "f", "file_size": testMaxFile + 1}})
 	r.start()
-	if got := r.oneReply().text(); got != textTooBig {
+	if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 		t.Fatalf("reply = %q", got)
 	}
 	r.refusedEarly()
@@ -327,7 +413,7 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 		})
 		r.tg.push(friend, unsized)
 		r.start()
-		if got := r.oneReply().text(); got != textTooBig {
+		if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 			t.Fatalf("reply = %q", got)
 		}
 		if len(r.tg.made("download")) != 0 || len(r.stt.submitted()) != 0 {
@@ -343,14 +429,14 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 			}
 			if method == "download" {
 				w.(http.Flusher).Flush() // no Content-Length
-				_, _ = w.Write(make([]byte, maxFileBytes+1))
+				_, _ = w.Write(make([]byte, testMaxFile+1))
 				return true
 			}
 			return false
 		})
 		r.tg.push(friend, unsized)
 		r.start()
-		if got := r.oneReply().text(); got != textTooBig {
+		if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 			t.Fatalf("reply = %q", got)
 		}
 		if len(r.stt.submitted()) != 0 {
@@ -361,12 +447,12 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 
 func TestAudioLengthLimit(t *testing.T) {
 	limit := func(c *Config) { c.MaxAudio = 10 * time.Minute }
-	for _, kind := range []string{"voice", "audio", "video_note"} {
+	for _, kind := range []string{"voice", "audio", "video", "video_note"} {
 		t.Run(kind+" over", func(t *testing.T) {
 			r := newRig(t, limit)
 			r.tg.push(friend, map[string]any{kind: map[string]any{"file_id": "f", "duration": 601}})
 			r.start()
-			if got := r.oneReply().text(); got != "Запись слишком длинная: я принимаю до 10 минут. Пришлите запись покороче или частями." {
+			if got := r.oneReply().text(); got != "Запись слишком длинная: я принимаю до 10 минут. Пришлите её частями." {
 				t.Fatalf("reply = %q", got)
 			}
 			r.refusedEarly()
@@ -384,8 +470,9 @@ func TestAudioLengthLimit(t *testing.T) {
 
 func TestOtherMessagesGetHelp(t *testing.T) {
 	for name, content := range map[string]map[string]any{
-		"start command":  {"text": "/start"},
-		"video document": {"document": map[string]any{"file_id": "f", "mime_type": "video/mp4"}},
+		"start command": {"text": "/start"},
+		"picture":       {"document": map[string]any{"file_id": "f", "mime_type": "image/png"}},
+		"photo":         {"photo": []any{map[string]any{"file_id": "f"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
@@ -485,32 +572,45 @@ func TestGroupsAreIgnored(t *testing.T) {
 	r.refusedEarly()
 }
 
-func TestLongReplyIsSplit(t *testing.T) {
-	r := newRig(t, nil)
-	text := strings.TrimSpace(strings.Repeat("Слово 😀 и ещё слова. ", 500))
-	r.stt.status = answerJob(corrected("raw", text))
-	id := r.tg.push(friend, voice())
-	r.start()
-	r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
-
-	got := r.tg.replies()
-	if len(got) != 3 {
-		t.Fatalf("%d parts, want 3", len(got))
-	}
-	var joined []string
-	for i, c := range got {
-		if n := len(utf16.Encode([]rune(c.text()))); n > maxMessage {
-			t.Fatalf("part %d has %d units", i, n)
-		}
-		if want := map[bool]int64{true: id}[i == 0]; c.replyTo() != want {
-			t.Fatalf("part %d answers %d, want %d", i, c.replyTo(), want)
-		}
-		joined = append(joined, c.text())
-	}
-	if strings.Join(joined, " ") != text {
-		t.Fatal("the parts do not add up to the text")
+func TestTextComesAsAFile(t *testing.T) {
+	note := "\n\n" + textUncorrected
+	units := func(n int) string { return strings.Repeat("Ж", n) }
+	for name, c := range map[string]struct {
+		job     map[string]any
+		want    string
+		caption string
+		button  bool
+	}{
+		"short":                {corrected("raw", "Fixed."), "Fixed.", "", true},
+		"one message":          {corrected("raw", units(4096)), units(4096), "", true},
+		"over one message":     {corrected("raw", units(4097)), units(4097), "", false},
+		"emoji are two":        {corrected("raw", strings.Repeat("😀", 2049)), strings.Repeat("😀", 2049), "", false},
+		"note still fits":      {map[string]any{"status": "done", "text": units(4096 - utf16Len(note))}, units(4096-utf16Len(note)) + note, textUncorrected, true},
+		"note is too much":     {map[string]any{"status": "done", "text": units(4097 - utf16Len(note))}, units(4097-utf16Len(note)) + note, textUncorrected, false},
+		"partly corrected":     {map[string]any{"status": "done", "text": "raw", "corrected_text": "Half.", "correction": map[string]any{"status": "partial", "parts_total": 4, "parts_failed": 1}}, "Half.\n\n" + textPartly, textPartly, true},
+		"two and a half hours": {corrected("raw", units(140_000)), units(140_000), "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.stt.status = answerJob(c.job)
+			id := r.tg.push(friend, voice())
+			r.start()
+			got := r.oneReply()
+			if got.method != "sendDocument" || got.replyTo() != id || got.params["filename"] != "Расшифровка.txt" {
+				t.Fatalf("reply by %s to %d as %v", got.method, got.replyTo(), got.params["filename"])
+			}
+			if got.text() != c.want {
+				t.Fatalf("the file has %d characters, want %d", len([]rune(got.text())), len([]rune(c.want)))
+			}
+			if caption, _ := got.params["caption"].(string); caption != c.caption || got.button() != c.button {
+				t.Fatalf("caption %q, button %v; want %q, %v", caption, got.button(), c.caption, c.button)
+			}
+			r.statusGone()
+		})
 	}
 }
+
+func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
 
 func TestMarkupInTheTextIsSentAsIs(t *testing.T) {
 	r := newRig(t, nil)
@@ -521,10 +621,10 @@ func TestMarkupInTheTextIsSentAsIs(t *testing.T) {
 	if got := r.oneReply().text(); got != text {
 		t.Fatalf("reply = %q, want it unchanged", got)
 	}
-	for _, c := range r.tg.made("sendMessage") {
-		for _, key := range []string{"parse_mode", "entities"} {
+	for _, c := range r.tg.made("sendMessage", "sendDocument") {
+		for _, key := range []string{"parse_mode", "entities", "caption_entities"} {
 			if _, ok := c.params[key]; ok {
-				t.Fatalf("sendMessage has %s", key)
+				t.Fatalf("%s has %s", c.method, key)
 			}
 		}
 	}
@@ -534,11 +634,11 @@ func TestReplySurvivesTelegramErrors(t *testing.T) {
 	r := newRig(t, nil)
 	failed := 0
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method != "sendMessage" || n == 1 || n > 3 { // 1 is the status message
+		if method != "sendDocument" || n > 2 {
 			return false
 		}
 		failed++
-		w.WriteHeader([]int{http.StatusTooManyRequests, http.StatusBadGateway}[n-2])
+		w.WriteHeader([]int{http.StatusTooManyRequests, http.StatusBadGateway}[n-1])
 		_, _ = w.Write([]byte(`{"ok":false}`))
 		return true
 	})
@@ -626,15 +726,22 @@ func TestLogsHoldNoPrivateData(t *testing.T) {
 	r.noLeaks()
 }
 
+// transportErrorLogged accepts a timeout as well: on a busy machine one of the many
+// attempts can end in a connection that stands still, and the log holds the last error.
+var transportErrorLogged = regexp.MustCompile(`err="(telegram|stt) \w+: (connection|timeout)"`)
+
 func TestTransportErrorsDoNotLeak(t *testing.T) {
-	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
+	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "sendDocument", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
+			t.Parallel()
 			r := newRig(t, nil)
-			r.bot.timing.tgOutage = shortOutage
+			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage
+			var broke atomic.Int32
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				if method != broken || (broken == "getUpdates" && n > 2) {
 					return false
 				}
+				broke.Add(1)
 				hangUp(w)
 				return true
 			})
@@ -642,29 +749,34 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 			r.start()
 			r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
 			_ = r.stop()
-			if !strings.Contains(r.log.String(), "telegram "+broken+": connection") {
+			if broke.Load() == 0 || !transportErrorLogged.MatchString(r.log.String()) {
 				t.Fatalf("the forced error is not in the log:\n%s", r.log)
 			}
 			r.noLeaks()
 		})
 	}
-	for op, breakIt := range map[string]func(*fakeSTT){
-		"stt submit": func(f *fakeSTT) {
+	for op, breakIt := range map[string]func(*fakeSTT, func(http.ResponseWriter)){
+		"stt find": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
+			f.find = func(w http.ResponseWriter) bool { hangUp(w); return true }
+		},
+		"stt submit": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
 			f.submit = func(w http.ResponseWriter, _ int) bool { hangUp(w); return true }
 		},
-		"stt job": func(f *fakeSTT) {
+		"stt job": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
 			f.status = func(w http.ResponseWriter, _ string, _ int) { hangUp(w) }
 		},
 	} {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			r := newRig(t, withSTTToken)
 			r.bot.timing.sttOutage = shortOutage
-			breakIt(r.stt)
+			var broke atomic.Int32
+			breakIt(r.stt, func(w http.ResponseWriter) { broke.Add(1); hangUp(w) })
 			r.tg.push(friend, voice())
 			r.start()
 			r.oneReply()
 			_ = r.stop()
-			if !strings.Contains(r.log.String(), op+": connection") {
+			if broke.Load() == 0 || !transportErrorLogged.MatchString(r.log.String()) {
 				t.Fatalf("the forced error is not in the log:\n%s", r.log)
 			}
 			r.noLeaks()

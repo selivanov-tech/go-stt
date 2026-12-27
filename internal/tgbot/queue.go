@@ -2,6 +2,7 @@ package tgbot
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,7 +96,8 @@ type task struct {
 	rec      *media // nil when the message has no recording
 	kind     string
 	received time.Time
-	notice   chan int64 // gives the id of the "in the queue" message once, 0 if there is none
+	progress atomic.Pointer[progress] // nil for a short recording
+	notice   chan int64               // gives the id of the "in the queue" message once, 0 if there is none
 }
 
 type admission int

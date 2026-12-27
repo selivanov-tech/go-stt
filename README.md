@@ -239,8 +239,8 @@ Inside the container the service still listens on loopback unless `STT_ADDR` say
 | `internal/correct` | `Corrector`: one LLM call per transcript, or per part of a long one, a check of the answer, and a failure category that is safe to log. |
 | `internal/buildinfo` | Commit and build time, set by the image build. |
 | `internal/config` | Env-driven config with `Validate()`: the `production` profile refuses to boot on the in-memory store, because it loses jobs on restart. |
-| `internal/tgbot` | Telegram bot: long polling, allowlist, job submit and poll over HTTP, reply splitting. Shares no code with the service. |
-| `cmd/tg-bot` | Entry point of the bot: config, signals, exit code. |
+| `internal/tgbot` | Telegram bot: long polling, allowlist, streaming a recording into a job, the answer as a file with a button. Shares no code with the service. |
+| `cmd/tg-bot` | Entry point of the bot: config, signals, exit code, `logout-cloud`. |
 | `cmd/server` | Wiring: config → store → optional supervisor → port → recovery → queue → HTTP server; `SIGINT`/`SIGTERM` finish the work, close the server, stop the worker. `log/slog` text logs. |
 
 ## Configuration
@@ -281,7 +281,7 @@ See [`.env.example`](.env.example).
 
 ## Telegram bot
 
-`cmd/tg-bot` is a second binary: it takes a voice note and answers with its text. It uses long polling, so it needs no public address, and it reaches the service only through `POST /v1/jobs` and `GET /v1/jobs/{id}`.
+`cmd/tg-bot` is a second binary: it takes a voice note, an audio file or a video and answers with its text in a file. It uses long polling, so it needs no public address, and it reaches the service only through `POST /v1/jobs`, `GET /v1/jobs` and `GET /v1/jobs/{id}`.
 
 ```bash
 TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
@@ -298,19 +298,39 @@ TGBOT_TOKEN_FILE=/abs/path/token TGBOT_ALLOWED_CHATS=<chat id> make tg-bot
 | `TGBOT_QUEUE_PER_CHAT` | `10` | recordings of one chat that may wait beside the running one (1–50); the next one is refused |
 | `TGBOT_QUEUE_TOTAL` | `30` | recordings of all chats that may wait beside the running ones (1–50) |
 | `TGBOT_DRAIN_TIMEOUT` | `60s` | how long the bot finishes accepted recordings after `SIGTERM` (Go duration) |
-| `TGBOT_JOB_TIMEOUT` | `30m` | cap for one recording (Go duration) |
-| `TGBOT_MAX_AUDIO_SECONDS` | `0` | refuse longer recordings before download; `0` means no limit; a document has no known length, so it is not checked |
+| `TGBOT_JOB_TIMEOUT` | `90m` | cap for one recording, download and upload included (Go duration) |
+| `TGBOT_MAX_AUDIO_SECONDS` | `0` | refuse longer recordings before download; `0` means no limit; a document has no known length, so go-stt checks it |
+| `TGBOT_MAX_FILE_MB` | `20` | largest file accepted (1–2000); above 20 only with a local Bot API server |
+| `TGBOT_LOCAL_API_URL` | — | `http://host:8081` of a [local Bot API server](https://core.telegram.org/bots/api#using-a-local-bot-api-server); empty means `api.telegram.org` |
+| `TGBOT_LOCAL_API_FILES_DIR` | — | the files directory of that server, mounted for the bot at the same absolute path; set both or neither |
 
 - **Access.** Private chats only. A chat outside the list gets one refusal per hour with its own chat id, and nothing it sent is downloaded. To add a person, let them write to the bot and put the id they see on the list. Groups are ignored.
-- **Input.** Voice notes, audio files, video notes, and documents of type `audio/*` or `application/ogg`, up to 20 MB (the Bot API download limit).
-- **Reply.** Jobs are sent with `correct: true`. The bot answers with `corrected_text`; when correction is not `done`, it sends `text` with a note. Replies are plain text, split at 4096 characters. A `429` from the service becomes "try again in a minute". A `503` or a broken connection means that the service restarts: the bot sends the job again for up to 5 minutes. A job lost in a service restart is sent again once.
+- **Input.** Voice notes, audio files, videos, video notes, and documents of type `audio/*`, `application/ogg`, `video/mp4`, `video/quicktime` or `video/webm`, up to `TGBOT_MAX_FILE_MB`. The bot sends a file on as it is; the worker finds the sound track.
+- **Reply.** The text comes as `Расшифровка.txt`, whatever its length. When it fits into one message (4096 characters), a button under the file sends it as a message; the bot keeps no text and reads its own file back from Telegram. Jobs are sent with `correct=true`; when the text is not corrected, or only in part, a note says so in the caption and at the end of the file. A long recording shows its progress, at most every 15 s.
+- **One job per recording.** The bot streams a recording to the service and never holds it in memory whole. Every job has a key made from the message with the bot token (HMAC), and the bot asks for the job by its key first: after a restart it waits for the job it has, without a second upload. A `429` from the service becomes "try again in a minute". A `503` or a broken connection means that the service restarts: the bot tries again for up to 5 minutes. A job lost in a service restart is sent again once.
 - **Service token.** Give the bot the token alone, without the consumer name. When go-stt answers `401`, the user gets the general error, nothing is retried, and the log shows `outcome=stt_unauthorized`.
-- **Privacy.** Audio stays in memory. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
+- **Privacy.** The bot writes nothing to the disk. Logs hold numbers and states only: no text, file names, user names, chat ids or URLs (a Bot API URL contains the token).
 - **Queue.** Recordings of one chat are handled one after another; different chats run side by side. A recording that has to wait gets a message at once. Text messages and refusals never wait for a recording. A waiting recording is a file id in memory: its audio is downloaded when its turn comes.
 - **Shutdown.** On `SIGTERM` the bot takes no new messages and finishes the accepted ones within `TGBOT_DRAIN_TIMEOUT`. It then removes its temporary messages and exits, at most 9 s later. Give the container more than both together (`docker run --stop-timeout 75` for the default). What it did not finish stays with Telegram, and the next start handles it; the user does nothing.
-- **Telegram outage.** When Telegram fails for a moment (no connection, a timeout, `5xx`, `429`), a download or a reply is tried again for up to 5 minutes, and a long reply goes on from the part that failed. When Telegram may already have taken a message (the connection broke or the answer never came), the bot sends it at most 4 times, with pauses of 5 s, 40 s and 3 min, so the chat gets 4 copies at worst. After that the recording is given up with a line of level `ERROR`: `reply lost` or `recording lost`. After 4 attempts without an answer, a `reply lost` may still be in the chat. During a shutdown it stays for the next start instead. A final refusal, such as `403` from a person who blocked the bot, is not repeated.
+- **Telegram outage.** When Telegram fails for a moment (no connection, a timeout, `5xx`, `429`), a download is tried again for up to 5 minutes and a reply for up to 6. When Telegram may already have taken a message (the connection broke or the answer never came), the bot sends it at most 4 times, with pauses of 5 s, 40 s and 3 min, so the chat gets 4 copies at worst. After that the recording is given up with a line of level `ERROR`: `reply lost` or `recording lost`. After 4 attempts without an answer, a `reply lost` may still be in the chat. During a shutdown it stays for the next start instead. A final refusal, such as `403` from a person who blocked the bot, is not repeated.
 - **Restart.** An update is confirmed to Telegram only when it and every earlier one are finished. So a crash loses no recording, but a message answered while an earlier one was unfinished is answered again. Telegram keeps unconfirmed updates for 24 hours and shows the bot the oldest 100: beyond that, new messages wait until the oldest is finished.
 - **A recording that crashes the bot** comes back after every restart, for up to 24 hours. It looks like this in the log: restarts, each with the same `count` in the line `updates pending at start`. The last `recording started` lines before the restart show which recordings were running. The likely cause is a memory limit that is too low.
+
+### Files above 20 MB: a local Bot API server
+
+`api.telegram.org` gives a bot files up to 20 MB. A local [Bot API server](https://github.com/tdlib/telegram-bot-api) started with `--local` has no such limit. It needs an `api_id` and an `api_hash` from <https://my.telegram.org>.
+
+```bash
+tg-bot logout-cloud          # once, with the bot stopped
+TGBOT_LOCAL_API_URL=http://bot-api:8081 TGBOT_LOCAL_API_FILES_DIR=/files TGBOT_MAX_FILE_MB=300 tg-bot
+```
+
+- **`logout-cloud`** ends with 0 when the bot is out, now or since an earlier call; with 3 after a temporary failure or a signal (call it again); with 1 after a refusal that a repeat does not cure, such as a wrong token. A call within 10 minutes of an earlier logout may be refused too: then wait and call it again.
+- **Address.** The bot connects only to loopback and private addresses, checked for every connection after DNS, and without a proxy: a wrong setting does not send the token to somebody else's server.
+- **Files.** The server does not serve files over HTTP. It returns a path on its own disk, so the bot must see the server's `--files-dir` at the same absolute path, with write access, and both should run as the same user (the server makes directories with mode 750). Keep the working directory of the server (`--dir`) apart: it holds the session and the unconfirmed updates, and the bot does not need it.
+- **Clean-up.** The bot deletes a recording when go-stt has confirmed that it has it, and a text when it has read it. It clears away its own files older than an hour at the start and every hour, so a file that was missed is gone within two hours. A recording waits for that when the answer to its upload was lost, when `TGBOT_JOB_TIMEOUT` ended during the upload, or when go-stt was away for longer than 5 minutes. While the bot is stopped nothing is cleared, except by the server itself, once a day.
+- **The directory names contain the bot token.** Do not list that directory in a log.
+- **Going back.** `api.telegram.org` takes the bot back 10 minutes after `logout-cloud` at the earliest.
 
 The service image holds the bot too, as `/tg-bot`. It runs in its own container, with the health check off, because that check asks go-stt:
 

@@ -21,9 +21,16 @@ type serviceRoute struct {
 	next    http.RoundTripper
 	service atomic.Pointer[serviceProcess]
 
-	mu      sync.Mutex
-	submits map[string]int // by status code, or "error"
-	polls   int            // answered ones
+	mu       sync.Mutex
+	submits  map[string]int // by status code, or "error"
+	searches map[string]int // by key, the same way
+	polls    int            // answered ones
+}
+
+func newServiceRoute(b *Bot) *serviceRoute {
+	s := &serviceRoute{next: b.stt.client.Transport, submits: map[string]int{}, searches: map[string]int{}}
+	b.stt.client.Transport = s
+	return s
 }
 
 func (s *serviceRoute) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -35,13 +42,17 @@ func (s *serviceRoute) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.URL.Host, req.Host = to.Host, to.Host
 	resp, err := s.next.RoundTrip(req)
 
+	outcome := "error"
+	if err == nil {
+		outcome = strconv.Itoa(resp.StatusCode)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case req.Method == http.MethodPost && err != nil:
-		s.submits["error"]++
 	case req.Method == http.MethodPost:
-		s.submits[strconv.Itoa(resp.StatusCode)]++
+		s.submits[outcome]++
+	case req.URL.Path == "/v1/jobs":
+		s.searches[outcome]++
 	case err == nil:
 		s.polls++
 	}
@@ -52,6 +63,12 @@ func (s *serviceRoute) submitted(outcome string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.submits[outcome]
+}
+
+func (s *serviceRoute) searched(outcome string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.searches[outcome]
 }
 
 func (s *serviceRoute) polled() int {
@@ -129,8 +146,7 @@ func TestServiceRestartUnderTheBot(t *testing.T) {
 				"STT_TOKENS=bot:" + token, "STT_WORKER_URL=" + worker.URL,
 				"STT_CORRECT_API_KEY=fake-key", "STT_CORRECT_BASE_URL=" + llm.URL,
 			}
-			route := &serviceRoute{next: r.bot.stt.client.Transport, submits: map[string]int{}}
-			r.bot.stt.client.Transport = route
+			route := newServiceRoute(r.bot)
 			service := startService(t, bin, log, env...)
 			route.service.Store(service)
 
@@ -158,7 +174,9 @@ func TestServiceRestartUnderTheBot(t *testing.T) {
 			}
 			if c.arrives == "down" {
 				recordings = append(recordings, r.tg.push(friend2, voice()))
-				r.waitFor("a failed submit", func() bool { return route.submitted("error") > 0 })
+				// Only a recording without a job searches by key; the first one has its job and
+				// asks for it by id. So this is the new recording, trying and failing.
+				r.waitFor("a failed attempt", func() bool { return route.searched("error") > 0 })
 			}
 			if !c.finishes && len(r.tg.replies()) != 0 {
 				t.Fatalf("an answer before the job was done: %+v", r.tg.replies())
