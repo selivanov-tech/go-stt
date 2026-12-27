@@ -34,7 +34,10 @@ func hear(rng *rand.Rand, words []engine.Word, lo, hi, jitter float64) []engine.
 		if w.Start < lo || w.End > hi {
 			continue // cut by the edge: not heard
 		}
-		shift := (rng.Float64()*2 - 1) * jitter
+		shift := 0.0
+		if jitter > 0 {
+			shift = (rng.Float64()*2 - 1) * jitter
+		}
 		out = append(out, engine.Word{Start: w.Start + shift, End: w.End + shift, Text: w.Text})
 	}
 	clean, _ := Clean(out, lo, hi)
@@ -125,6 +128,69 @@ func TestRepeatedSpeechStays(t *testing.T) {
 	got, _ := Append(hear(rand.New(rand.NewPCG(1, 1)), spoken, 0, 20, 0.1), hear(rand.New(rand.NewPCG(2, 2)), spoken, 9, 30, 0.1), 9, 20)
 	if !slices.Equal(texts(got), texts(spoken)) {
 		t.Errorf("joined %v, want %v", texts(got), texts(spoken))
+	}
+}
+
+// evenly speaks the words one every step seconds.
+func evenly(list string, start, step float64) []engine.Word {
+	var out []engine.Word
+	for i, text := range strings.Fields(list) {
+		at := start + float64(i)*step
+		out = append(out, engine.Word{Start: at, End: at + step*0.8, Text: text})
+	}
+	return out
+}
+
+// A word said several times in a row, faster than two hearings of one word are told apart
+// by time: a number, or "yes yes yes". Every position of the overlap is tried.
+func TestQuickRepetitionsAtEveryPosition(t *testing.T) {
+	const list = "мы платим по этому счёту пять ноль ноль ноль рублей и всего там ещё да да да да нет"
+	for _, step := range []float64{0.12, 0.2, 0.3, 0.45} {
+		spoken := evenly(list, 0, step)
+		total := spoken[len(spoken)-1].End
+		for lo := 0.0; lo < total; lo += 0.05 {
+			for _, overlap := range []float64{2, 3, 5} {
+				left, right := hear(nil, spoken, 0, lo+overlap, 0), hear(nil, spoken, lo, total+1, 0)
+				if got, _ := Append(left, right, lo, lo+overlap); !slices.Equal(texts(got), texts(spoken)) {
+					t.Fatalf("step %v, overlap of %v s at %.2f: %q", step, overlap, lo, strings.Join(texts(got), " "))
+				}
+			}
+		}
+	}
+}
+
+// The same with other speech around, and with times that differ between two hearings as
+// they do in the real recognizer.
+func TestQuickRepetitionsWithUnsteadyTimes(t *testing.T) {
+	doubled, lost, seams := 0, 0, 0
+	for seed := range uint64(6000) {
+		rng := rand.New(rand.NewPCG(seed, 7))
+		var spoken []engine.Word
+		at := 0.0
+		for len(spoken) < 90 {
+			text, times, step := fmt.Sprintf("слово%d", rng.IntN(30)), 1, 0.15+rng.Float64()*0.4
+			if rng.IntN(4) == 0 {
+				text, times = []string{"ноль", "да", "нет"}[rng.IntN(3)], 2+rng.IntN(5)
+			}
+			for range times {
+				spoken = append(spoken, engine.Word{Start: at, End: at + step*0.8, Text: text})
+				at += step
+			}
+			at += rng.Float64() * 0.3
+		}
+		lo := 5 + rng.Float64()*(at-20)
+		jitter := []float64{0, 0.02, 0.05, 0.1}[seed%4]
+		left, right := hear(rng, spoken, 0, lo+10, jitter), hear(rng, spoken, lo, at+1, jitter)
+		got, _ := Append(left, right, lo, lo+10)
+		seams++
+		if len(got) > len(spoken) {
+			doubled++
+		} else if !slices.Equal(texts(got), texts(spoken)) {
+			lost++
+		}
+	}
+	if doubled+lost > 0 {
+		t.Errorf("%d seams with a doubled word and %d with a lost one, of %d", doubled, lost, seams)
 	}
 }
 
