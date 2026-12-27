@@ -80,6 +80,9 @@ func NewServer(cfg config.Config, q queue.Queue, jobs store.Jobs, opts ...Option
 	if cfg.CorrectTimeout <= 0 {
 		cfg.CorrectTimeout = config.DefaultCorrectTimeout
 	}
+	if cfg.CorrectParallel <= 0 {
+		cfg.CorrectParallel = config.DefaultCorrectParallel
+	}
 	if cfg.JobTTL <= 0 {
 		cfg.JobTTL = config.DefaultJobTTL
 	}
@@ -96,6 +99,7 @@ func NewServer(cfg config.Config, q queue.Queue, jobs store.Jobs, opts ...Option
 			BaseURL:   cfg.CorrectBaseURL,
 			Timeout:   cfg.CorrectTimeout,
 			Providers: cfg.CorrectProviders,
+			Parallel:  cfg.CorrectParallel,
 		}),
 	}
 	s.cut, s.cutOff = context.WithCancel(context.Background())

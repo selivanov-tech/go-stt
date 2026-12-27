@@ -21,6 +21,7 @@ type Status string
 
 const (
 	StatusDone        Status = "done"
+	StatusPartial     Status = "partial"     // some parts of a long text stayed raw
 	StatusFailed      Status = "failed"      // the call failed or the answer was rejected
 	StatusUnavailable Status = "unavailable" // no key configured
 	StatusSkipped     Status = "skipped"     // nothing to correct
@@ -34,6 +35,7 @@ type Config struct {
 	BaseURL   string
 	Timeout   time.Duration
 	Providers []string // upstream providers allowed to serve the model; empty means any
+	Parallel  int      // parts of long texts corrected at once
 }
 
 // Info is the "correction" object of the API.
@@ -42,9 +44,12 @@ type Info struct {
 	Model     string   `json:"model,omitempty"`
 	LatencyMS int64    `json:"latency_ms,omitempty"`
 	CostUSD   *float64 `json:"cost_usd,omitempty"`
+
+	PartsTotal  int `json:"parts_total,omitempty"` // only for a text corrected in parts
+	PartsFailed int `json:"parts_failed,omitempty"`
 }
 
-// Outcome is the result of one correction. Text is set only when Status is done;
+// Outcome is the result of one correction. Text is set when Status is done or partial;
 // Failure is a category that is safe to log.
 type Outcome struct {
 	Text    string
@@ -55,11 +60,13 @@ type Outcome struct {
 type Corrector struct {
 	cfg    Config
 	client *http.Client
+	calls  chan struct{} // one place for every running call about a part
 }
 
 func New(cfg Config) *Corrector {
 	return &Corrector{
-		cfg: cfg,
+		cfg:   cfg,
+		calls: make(chan struct{}, max(cfg.Parallel, 1)),
 		client: &http.Client{
 			// A redirect would carry the transcript to another address.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -67,32 +74,43 @@ func New(cfg Config) *Corrector {
 	}
 }
 
-// Correct never fails the caller: without a correction the raw text stands.
-func (c *Corrector) Correct(ctx context.Context, text string) Outcome {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return Outcome{Info: Info{Status: StatusSkipped}}
+// Skip says that there is nothing to do for this text, and why.
+func (c *Corrector) Skip(text string) (Outcome, bool) {
+	if strings.TrimSpace(text) == "" {
+		return Outcome{Info: Info{Status: StatusSkipped}}, true
 	}
 	if c.cfg.APIKey == "" {
-		return Outcome{Info: Info{Status: StatusUnavailable}}
+		return Outcome{Info: Info{Status: StatusUnavailable}}, true
 	}
+	return Outcome{}, false
+}
 
+// Correct never fails the caller: without a correction the raw text stands.
+func (c *Corrector) Correct(ctx context.Context, text string) Outcome {
+	if out, skip := c.Skip(text); skip {
+		return out
+	}
 	started := time.Now()
+	parts := Split(strings.TrimSpace(text), nil)
+	if len(parts) == 1 {
+		p := &parts[0]
+		p.Fixed, p.CostUSD, p.Failure = c.fix(ctx, p.Raw)
+	} else {
+		c.Fix(ctx, nil, parts, func() {})
+	}
+	return c.Outcome(parts, time.Since(started))
+}
+
+// fix is one call to the model with a check of its answer.
+func (c *Corrector) fix(ctx context.Context, text string) (fixed string, cost *float64, failure string) {
 	answer, cost, failure := c.ask(ctx, text)
 	if failure == "" && !plausible(text, answer) {
 		failure = "rejected_length"
 	}
-	out := Outcome{Failure: failure, Info: Info{
-		Status:    StatusFailed,
-		Model:     c.cfg.Model,
-		LatencyMS: max(1, time.Since(started).Milliseconds()),
-		CostUSD:   cost,
-	}}
-	if failure == "" {
-		out.Info.Status = StatusDone
-		out.Text = answer
+	if failure != "" {
+		return "", cost, failure
 	}
-	return out
+	return answer, cost, ""
 }
 
 type message struct {
