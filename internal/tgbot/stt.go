@@ -77,7 +77,7 @@ type jobFailure struct {
 	limit  time.Duration
 }
 
-var knownFailures = map[string]bool{"too_long": true, "unreadable_audio": true, "gave_up": true, "engine_error": true}
+var knownFailures = map[string]bool{"too_long": true, "unreadable_audio": true, "gave_up": true, "worker_unavailable": true, "engine_error": true}
 
 func (e *jobFailure) Error() string { return strings.TrimSpace("stt: job failed " + e.reason) }
 
