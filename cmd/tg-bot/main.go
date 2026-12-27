@@ -2,7 +2,7 @@
 //
 // "tg-bot logout-cloud" takes the bot off api.telegram.org, once, before a local Bot
 // API server is used. Exit codes: 0 the bot is out, now or since an earlier call; 3 a
-// temporary failure, call it again; 1 a refusal that a repeat does not cure, such as a
+// temporary failure or a signal, call it again; 1 a refusal that a repeat does not cure, such as a
 // wrong token.
 package main
 

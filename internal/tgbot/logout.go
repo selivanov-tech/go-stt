@@ -38,5 +38,9 @@ func logOutCloud(ctx context.Context, getenv func(string) string, client *http.C
 	return err
 }
 
-// IsTemporary reports whether the same call may work later.
-func IsTemporary(err error) bool { return isRetryable(err) }
+// IsTemporary reports whether the same call may work later. A call that a signal cut off
+// is one of them.
+func IsTemporary(err error) bool {
+	ce := asCallError(err)
+	return ce != nil && (ce.retryable() || ce.kind == kindCanceled)
+}

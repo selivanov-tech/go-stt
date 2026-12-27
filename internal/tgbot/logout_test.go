@@ -1,6 +1,7 @@
 package tgbot
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -43,6 +44,18 @@ func TestLogOutCloud(t *testing.T) {
 				t.Fatal("want one request, to the cloud")
 			}
 		})
+	}
+}
+
+func TestLogOutCutOffBySignalIsTemporary(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	if err := logOutCloud(ctx, logOutEnv, client); err == nil || !IsTemporary(err) {
+		t.Fatalf("err = %v, want a temporary one", err)
 	}
 }
 
