@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // timing holds every wait of the bot; tests shrink them.
@@ -20,7 +21,8 @@ type timing struct {
 	retryBase    time.Duration   // between attempts of one Telegram call, doubled up to pauseMax
 	pauseMax     time.Duration   // the same for giving go-stt a recording, which starts at jobPoll
 	floodPause   time.Duration   // the most to wait before asking again, whatever a 429 says
-	tgOutage     time.Duration   // how long one download or one reply may take, failures included
+	tgOutage     time.Duration   // how long Telegram may fail to give a file or to delete a message
+	replyLimit   time.Duration   // how long one reply may take, failures included
 	unsurePauses []time.Duration // after a message that may have arrived; no more attempts than these and one
 	typingEvery  time.Duration   // Telegram shows "typing" for 5 s
 	pollPause    time.Duration   // between getUpdates calls while some work is unfinished
@@ -32,7 +34,7 @@ type timing struct {
 
 // pollPause must stay above 0.5 s: for the same offset repeated sooner Telegram
 // returns one update only. confirmLimit must stay above 3 s: Telegram may hold a
-// repeated offset that long. unsurePauses with their attempts must fit into tgOutage and
+// repeated offset that long. unsurePauses with their attempts must fit into replyLimit and
 // reach far into it: short ones would be over before a short outage is. At shutdown the
 // bot needs at most Config.DrainTimeout + 2×grace (status message, then reply) +
 // confirmLimit.
@@ -44,6 +46,7 @@ var defaultTiming = timing{
 	pauseMax:     10 * time.Second,
 	floodPause:   time.Minute,
 	tgOutage:     5 * time.Minute,
+	replyLimit:   6 * time.Minute,
 	unsurePauses: []time.Duration{5 * time.Second, 40 * time.Second, 3 * time.Minute},
 	typingEvery:  4 * time.Second,
 	pollPause:    time.Second,
@@ -335,7 +338,7 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 
 // refuse tells a stranger the number of the chat.
 func (b *Bot) refuse(ctx context.Context, t *task, now time.Time) {
-	_, err := b.send(ctx, b.timing.tgOutage, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
+	err := b.send(ctx, b.timing.replyLimit, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
 	sent := err == nil
 	b.refusals.end(t.m.Chat.ID, now, sent) // before finish: the next message may come right after
 	b.log.Info("chat refused", "reply_sent", sent)
@@ -381,9 +384,12 @@ func (b *Bot) deleteTemporary(ctx context.Context, t *task, id int64, tried func
 	}
 }
 
-// result is what came out of one recording. Everything except reply may be logged.
+// result is what came out of one recording. Everything except reply and text may be
+// logged.
 type result struct {
-	reply      string
+	reply      string // a message to the user, when there is no text
+	text       string // of the recording, sent as a file
+	note       string // says that the text was not corrected
 	outcome    string
 	correction string
 	chars      int
@@ -411,17 +417,20 @@ func (b *Bot) leave(err error) bool {
 // answer sends the reply and finishes the update. When the shutdown cut the work off,
 // it does not finish it: the next start gets the message again.
 func (b *Bot) answer(ctx context.Context, t *task, r result) {
-	var parts int
 	var sendErr error
 	if !r.left {
-		limit := b.timing.tgOutage
+		limit := b.timing.replyLimit
 		if r.gaveUp { // Telegram has had its time: only a short try to say so
 			limit = b.timing.grace
 		}
-		parts, sendErr = b.send(ctx, limit, t.m.Chat.ID, t.m.ID, r.reply)
+		if r.text != "" {
+			sendErr = b.sendText(ctx, limit, t.m, r)
+		} else {
+			sendErr = b.send(ctx, limit, t.m.Chat.ID, t.m.ID, r.reply)
+		}
 		r.left = b.leave(sendErr)
 	}
-	attrs := []any{"n", t.n, "outcome", r.outcome, "reply_sent", !r.left && sendErr == nil, "parts", parts,
+	attrs := []any{"n", t.n, "outcome", r.outcome, "reply_sent", !r.left && sendErr == nil, "file", r.text != "",
 		"ms", time.Since(t.received).Milliseconds()}
 	if t.rec != nil {
 		attrs = append(attrs, "kind", t.kind, "audio_s", t.rec.Duration, "bytes", r.bytes,
@@ -479,12 +488,13 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 	case strings.TrimSpace(job.Text) == "":
 		r.reply, r.outcome = textNoSpeech, "no_speech"
 	case r.correction == "done" && strings.TrimSpace(job.CorrectedText) != "":
-		r.reply, r.outcome = job.CorrectedText, "corrected"
-		r.chars = len([]rune(r.reply))
+		r.text, r.outcome = strings.TrimSpace(job.CorrectedText), "corrected"
+	case r.correction == "partial" && strings.TrimSpace(job.CorrectedText) != "":
+		r.text, r.note, r.outcome = strings.TrimSpace(job.CorrectedText), textPartly, "partly_corrected"
 	default:
-		r.reply, r.outcome = job.Text+"\n\n"+textUncorrected, "uncorrected"
-		r.chars = len([]rune(job.Text))
+		r.text, r.note, r.outcome = strings.TrimSpace(job.Text), textUncorrected, "uncorrected"
 	}
+	r.chars = utf8.RuneCountInString(r.text)
 	return r
 }
 
@@ -517,7 +527,7 @@ func (b *Bot) failure(ctx context.Context, err error, r result) result {
 // knownCorrection keeps an unexpected value from the service out of the log.
 func knownCorrection(status string) string {
 	switch status {
-	case "done", "failed", "unavailable", "skipped":
+	case "done", "partial", "failed", "unavailable", "skipped":
 		return status
 	case "":
 		return "none"
@@ -664,25 +674,33 @@ func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 	}
 }
 
-// send sends text in as many messages as it needs; the first answers replyTo. All of
-// it takes at most limit. A part that failed is tried again, the ones before it are not.
-func (b *Bot) send(ctx context.Context, limit time.Duration, chat, replyTo int64, text string) (parts int, err error) {
+// send sends a message of the bot itself. It takes at most limit.
+func (b *Bot) send(ctx context.Context, limit time.Duration, chat, replyTo int64, text string) error {
+	return b.deliver(ctx, limit, func(ctx context.Context) error {
+		_, err := b.tg.sendMessage(ctx, chat, text, replyTo, false)
+		return err
+	})
+}
+
+// sendText sends the text of a recording as a file. The note is in the file too: the
+// caption is lost when somebody passes the file on.
+func (b *Bot) sendText(ctx context.Context, limit time.Duration, m *message, r result) error {
+	text := r.text
+	if r.note != "" {
+		text += "\n\n" + r.note
+	}
+	return b.deliver(ctx, limit, func(ctx context.Context) error {
+		return b.tg.sendText(ctx, m.Chat.ID, m.ID, text, r.note)
+	})
+}
+
+// deliver repeats a message until Telegram has it, for at most limit.
+func (b *Bot) deliver(ctx context.Context, limit time.Duration, send func(context.Context) error) error {
 	ctx, cancel := b.graceful(ctx)
 	defer cancel()
 	ctx, cancelLimit := context.WithTimeout(ctx, limit)
 	defer cancelLimit()
-	for _, part := range splitMessage(text, maxMessage) {
-		err = b.retry(ctx, func() error {
-			_, err := b.tg.sendMessage(ctx, chat, part, replyTo, false)
-			return err
-		})
-		if err != nil {
-			return parts, err
-		}
-		parts++
-		replyTo = 0
-	}
-	return parts, nil
+	return b.retry(ctx, func() error { return send(ctx) })
 }
 
 // retry repeats fn until it works, fails for good or ctx ends. A message that may have

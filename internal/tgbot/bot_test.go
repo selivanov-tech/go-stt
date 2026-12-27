@@ -61,7 +61,7 @@ func TestStatusMessageComesFirstAndGoesBeforeTheReply(t *testing.T) {
 
 	calls := r.tg.made("sendMessage", "sendChatAction", "deleteMessage")
 	// Without "typing": a cancelled request may still reach the server after the reply.
-	flow := r.tg.made("sendMessage", "deleteMessage")
+	flow := r.tg.made("sendMessage", "sendDocument", "deleteMessage")
 	first, last, beforeLast := calls[0], flow[len(flow)-1], flow[len(flow)-2]
 	if first.text() != textStatus || first.replyTo() != id {
 		t.Fatalf("first call = %+v, want the status as an answer to %d", first, id)
@@ -493,32 +493,45 @@ func TestGroupsAreIgnored(t *testing.T) {
 	r.refusedEarly()
 }
 
-func TestLongReplyIsSplit(t *testing.T) {
-	r := newRig(t, nil)
-	text := strings.TrimSpace(strings.Repeat("Слово 😀 и ещё слова. ", 500))
-	r.stt.status = answerJob(corrected("raw", text))
-	id := r.tg.push(friend, voice())
-	r.start()
-	r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
-
-	got := r.tg.replies()
-	if len(got) != 3 {
-		t.Fatalf("%d parts, want 3", len(got))
-	}
-	var joined []string
-	for i, c := range got {
-		if n := len(utf16.Encode([]rune(c.text()))); n > maxMessage {
-			t.Fatalf("part %d has %d units", i, n)
-		}
-		if want := map[bool]int64{true: id}[i == 0]; c.replyTo() != want {
-			t.Fatalf("part %d answers %d, want %d", i, c.replyTo(), want)
-		}
-		joined = append(joined, c.text())
-	}
-	if strings.Join(joined, " ") != text {
-		t.Fatal("the parts do not add up to the text")
+func TestTextComesAsAFile(t *testing.T) {
+	note := "\n\n" + textUncorrected
+	units := func(n int) string { return strings.Repeat("Ж", n) }
+	for name, c := range map[string]struct {
+		job     map[string]any
+		want    string
+		caption string
+		button  bool
+	}{
+		"short":                {corrected("raw", "Fixed."), "Fixed.", "", true},
+		"one message":          {corrected("raw", units(4096)), units(4096), "", true},
+		"over one message":     {corrected("raw", units(4097)), units(4097), "", false},
+		"emoji are two":        {corrected("raw", strings.Repeat("😀", 2049)), strings.Repeat("😀", 2049), "", false},
+		"note still fits":      {map[string]any{"status": "done", "text": units(4096 - utf16Len(note))}, units(4096-utf16Len(note)) + note, textUncorrected, true},
+		"note is too much":     {map[string]any{"status": "done", "text": units(4097 - utf16Len(note))}, units(4097-utf16Len(note)) + note, textUncorrected, false},
+		"partly corrected":     {map[string]any{"status": "done", "text": "raw", "corrected_text": "Half.", "correction": map[string]any{"status": "partial", "parts_total": 4, "parts_failed": 1}}, "Half.\n\n" + textPartly, textPartly, true},
+		"two and a half hours": {corrected("raw", units(140_000)), units(140_000), "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.stt.status = answerJob(c.job)
+			id := r.tg.push(friend, voice())
+			r.start()
+			got := r.oneReply()
+			if got.method != "sendDocument" || got.replyTo() != id || got.params["filename"] != "Расшифровка.txt" {
+				t.Fatalf("reply by %s to %d as %v", got.method, got.replyTo(), got.params["filename"])
+			}
+			if got.text() != c.want {
+				t.Fatalf("the file has %d characters, want %d", len([]rune(got.text())), len([]rune(c.want)))
+			}
+			if caption, _ := got.params["caption"].(string); caption != c.caption || got.button() != c.button {
+				t.Fatalf("caption %q, button %v; want %q, %v", caption, got.button(), c.caption, c.button)
+			}
+			r.statusGone()
+		})
 	}
 }
+
+func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
 
 func TestMarkupInTheTextIsSentAsIs(t *testing.T) {
 	r := newRig(t, nil)
@@ -529,10 +542,10 @@ func TestMarkupInTheTextIsSentAsIs(t *testing.T) {
 	if got := r.oneReply().text(); got != text {
 		t.Fatalf("reply = %q, want it unchanged", got)
 	}
-	for _, c := range r.tg.made("sendMessage") {
-		for _, key := range []string{"parse_mode", "entities"} {
+	for _, c := range r.tg.made("sendMessage", "sendDocument") {
+		for _, key := range []string{"parse_mode", "entities", "caption_entities"} {
 			if _, ok := c.params[key]; ok {
-				t.Fatalf("sendMessage has %s", key)
+				t.Fatalf("%s has %s", c.method, key)
 			}
 		}
 	}
@@ -542,11 +555,11 @@ func TestReplySurvivesTelegramErrors(t *testing.T) {
 	r := newRig(t, nil)
 	failed := 0
 	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
-		if method != "sendMessage" || n == 1 || n > 3 { // 1 is the status message
+		if method != "sendDocument" || n > 2 {
 			return false
 		}
 		failed++
-		w.WriteHeader([]int{http.StatusTooManyRequests, http.StatusBadGateway}[n-2])
+		w.WriteHeader([]int{http.StatusTooManyRequests, http.StatusBadGateway}[n-1])
 		_, _ = w.Write([]byte(`{"ok":false}`))
 		return true
 	})
@@ -635,10 +648,10 @@ func TestLogsHoldNoPrivateData(t *testing.T) {
 }
 
 func TestTransportErrorsDoNotLeak(t *testing.T) {
-	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "deleteMessage"} {
+	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "sendDocument", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
 			r := newRig(t, nil)
-			r.bot.timing.tgOutage = shortOutage
+			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				if method != broken || (broken == "getUpdates" && n > 2) {
 					return false

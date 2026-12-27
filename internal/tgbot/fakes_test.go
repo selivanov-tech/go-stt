@@ -36,6 +36,9 @@ type apiCall struct {
 
 func (c apiCall) text() string { s, _ := c.params["text"].(string); return s }
 func (c apiCall) chat() int64  { f, _ := c.params["chat_id"].(float64); return int64(f) }
+
+// button says whether the message has one.
+func (c apiCall) button() bool { return c.params["reply_markup"] != nil }
 func (c apiCall) replyTo() int64 {
 	p, _ := c.params["reply_parameters"].(map[string]any)
 	f, _ := p["message_id"].(float64)
@@ -63,9 +66,11 @@ type fakeTelegram struct {
 }
 
 type shownMessage struct {
-	id   int
-	chat int64
-	text string
+	id     int
+	chat   int64
+	text   string // of a file: what is in it
+	file   bool
+	button bool
 }
 
 // sameOffsetGap stands for Telegram's 0.5 s: the same offset sooner gets one update.
@@ -88,7 +93,11 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method = "download"
 	}
 	call := apiCall{method: method}
-	_ = json.NewDecoder(r.Body).Decode(&call.params)
+	if method == "sendDocument" {
+		call.params = readForm(r)
+	} else {
+		_ = json.NewDecoder(r.Body).Decode(&call.params)
+	}
 
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
@@ -126,11 +135,11 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(5 * time.Millisecond) // stands in for the long poll
 		}
 		ok(pending)
-	case "sendMessage":
+	case "sendMessage", "sendDocument":
 		f.mu.Lock()
 		f.nextID++
 		id := f.nextID
-		f.shown = append(f.shown, shownMessage{id, call.chat(), call.text()})
+		f.shown = append(f.shown, shownMessage{id: id, chat: call.chat(), text: call.text(), file: method == "sendDocument", button: call.button()})
 		lose := f.loseAnswer
 		f.mu.Unlock()
 		if lose != nil && lose(w, r, call.text()) {
@@ -170,6 +179,34 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		ok(true)
 	}
+}
+
+// readForm reads the form of sendDocument like the JSON of the other methods. The file
+// without its UTF-8 mark becomes "text", so tests can treat it like a message.
+func readForm(r *http.Request) map[string]any {
+	params := map[string]any{}
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		return params
+	}
+	for name, values := range r.MultipartForm.Value {
+		var v any
+		if json.Unmarshal([]byte(values[0]), &v) != nil {
+			v = values[0]
+		}
+		params[name] = v
+	}
+	for name, files := range r.MultipartForm.File {
+		f, err := files[0].Open()
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(f)
+		_ = f.Close()
+		if text, ok := bytes.CutPrefix(data, []byte("\xef\xbb\xbf")); ok && name == "document" {
+			params["text"], params["filename"] = string(text), files[0].Filename
+		}
+	}
+	return params
 }
 
 // store puts a file where a local server keeps it and returns its path.
@@ -275,7 +312,7 @@ func (f *fakeTelegram) unconfirmed() int {
 // replies are the messages sent to the user without the temporary ones.
 func (f *fakeTelegram) replies() []apiCall {
 	var out []apiCall
-	for _, c := range f.made("sendMessage") {
+	for _, c := range f.made("sendMessage", "sendDocument") {
 		if c.text() != textStatus && c.text() != textQueued {
 			out = append(out, c)
 		}
@@ -513,6 +550,7 @@ func testTiming() timing {
 		pauseMax:     10 * time.Millisecond,
 		floodPause:   20 * time.Millisecond,
 		tgOutage:     5 * time.Second,
+		replyLimit:   5 * time.Second,
 		unsurePauses: []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond},
 		sttOutage:    5 * time.Second,
 		confirmLimit: time.Second,

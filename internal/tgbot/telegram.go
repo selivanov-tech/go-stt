@@ -20,6 +20,9 @@ const (
 
 	maxAPIResponse = 16 << 20
 	callTimeout    = 10 * time.Second
+	// sendTimeout is for a message somebody waits for. A local server answers when
+	// Telegram has the message, so it can take longer than the cloud.
+	sendTimeout = 30 * time.Second
 	// localFileTimeout is for getFile of a local server, which downloads the file first.
 	localFileTimeout = 15 * time.Minute
 )
@@ -31,11 +34,11 @@ type telegram struct {
 
 	files string // directory of a local server, empty for api.telegram.org
 
-	sendTimeout time.Duration // for one sendMessage; tests shorten it
+	sendTimeout time.Duration // for one sendMessage or sendDocument; tests shorten it
 }
 
 func newTelegram(base string, token Secret) *telegram {
-	return &telegram{base: base, token: token, client: newHTTPClient(true), sendTimeout: callTimeout}
+	return &telegram{base: base, token: token, client: newHTTPClient(true), sendTimeout: sendTimeout}
 }
 
 type update struct {
@@ -93,20 +96,23 @@ func hasSound(mime string) bool {
 
 // call runs one Bot API method and decodes its result into out (nil to ignore it).
 func (t *telegram) call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
+	body, err := json.Marshal(params)
+	if err != nil {
+		return &callError{op: "telegram " + method, kind: kindDecode}
+	}
+	return t.post(ctx, timeout, method, "application/json", body, out)
+}
+
+func (t *telegram) post(ctx context.Context, timeout time.Duration, method, contentType string, body []byte, out any) error {
 	op := "telegram " + method
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	body, err := json.Marshal(params)
-	if err != nil {
-		return &callError{op: op, kind: kindDecode}
-	}
 	endpoint := t.base + "/bot" + t.token.reveal() + "/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return transportError(op, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	// The error alone does not tell a connection that was never made from an answer that
 	// never came: both can be the same timeout.
 	var connected atomic.Bool
@@ -202,11 +208,16 @@ func (t *telegram) sendMessage(ctx context.Context, chat int64, text string, rep
 		ID int64 `json:"message_id"`
 	}
 	err := t.call(ctx, t.sendTimeout, "sendMessage", params, &sent)
+	return sent.ID, unsureAnswer(err)
+}
+
+// unsureAnswer marks an error after which the message may still be in the chat.
+func unsureAnswer(err error) error {
 	if ce := asCallError(err); ce != nil {
 		// An HTTP error is an answer: Telegram did not take the message.
 		ce.unsure = ce.connected && ce.kind != kindHTTP
 	}
-	return sent.ID, err
+	return err
 }
 
 func (t *telegram) editMessage(ctx context.Context, chat, id int64, text string) error {
