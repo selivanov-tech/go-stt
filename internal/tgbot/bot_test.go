@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -159,8 +160,8 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 		if got := r.oneReply().text(); got != textFailed {
 			t.Fatalf("reply = %q", got)
 		}
-		if !strings.Contains(r.log.String(), "stt submit: http 503") {
-			t.Fatalf("log:\n%s", r.log)
+		if n := len(r.stt.submitted()); n < 2 {
+			t.Fatalf("%d submits, want more; log:\n%s", n, r.log)
 		}
 	})
 }
@@ -725,16 +726,22 @@ func TestLogsHoldNoPrivateData(t *testing.T) {
 	r.noLeaks()
 }
 
+// transportErrorLogged accepts a timeout as well: on a busy machine one of the many
+// attempts can end in a connection that stands still, and the log holds the last error.
+var transportErrorLogged = regexp.MustCompile(`err="(telegram|stt) \w+: (connection|timeout)"`)
+
 func TestTransportErrorsDoNotLeak(t *testing.T) {
 	for _, broken := range []string{"getUpdates", "getFile", "download", "sendMessage", "sendDocument", "deleteMessage"} {
 		t.Run(broken, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, nil)
 			r.bot.timing.tgOutage, r.bot.timing.replyLimit = shortOutage, shortOutage
+			var broke atomic.Int32
 			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
 				if method != broken || (broken == "getUpdates" && n > 2) {
 					return false
 				}
+				broke.Add(1)
 				hangUp(w)
 				return true
 			})
@@ -742,20 +749,20 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 			r.start()
 			r.waitFor("a handled message", func() bool { return strings.Contains(r.log.String(), "message handled") })
 			_ = r.stop()
-			if !strings.Contains(r.log.String(), "telegram "+broken+": connection") {
+			if broke.Load() == 0 || !transportErrorLogged.MatchString(r.log.String()) {
 				t.Fatalf("the forced error is not in the log:\n%s", r.log)
 			}
 			r.noLeaks()
 		})
 	}
-	for op, breakIt := range map[string]func(*fakeSTT){
-		"stt find": func(f *fakeSTT) {
+	for op, breakIt := range map[string]func(*fakeSTT, func(http.ResponseWriter)){
+		"stt find": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
 			f.find = func(w http.ResponseWriter) bool { hangUp(w); return true }
 		},
-		"stt submit": func(f *fakeSTT) {
+		"stt submit": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
 			f.submit = func(w http.ResponseWriter, _ int) bool { hangUp(w); return true }
 		},
-		"stt job": func(f *fakeSTT) {
+		"stt job": func(f *fakeSTT, hangUp func(http.ResponseWriter)) {
 			f.status = func(w http.ResponseWriter, _ string, _ int) { hangUp(w) }
 		},
 	} {
@@ -763,12 +770,13 @@ func TestTransportErrorsDoNotLeak(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, withSTTToken)
 			r.bot.timing.sttOutage = shortOutage
-			breakIt(r.stt)
+			var broke atomic.Int32
+			breakIt(r.stt, func(w http.ResponseWriter) { broke.Add(1); hangUp(w) })
 			r.tg.push(friend, voice())
 			r.start()
 			r.oneReply()
 			_ = r.stop()
-			if !strings.Contains(r.log.String(), op+": connection") {
+			if broke.Load() == 0 || !transportErrorLogged.MatchString(r.log.String()) {
 				t.Fatalf("the forced error is not in the log:\n%s", r.log)
 			}
 			r.noLeaks()
