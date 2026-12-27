@@ -26,12 +26,39 @@ type Job struct {
 	Params     Params    `json:"params"`
 	Consumer   string    `json:"consumer,omitempty"`
 	Audio      Audio     `json:"audio"`
-	Attempts   int       `json:"attempts"` // how many times a transcription was started
+	Attempts   int       `json:"attempts"`          // starts of the transcription, or of the current window
+	Suspect    bool      `json:"suspect,omitempty"` // the worker or the service died under it: it runs alone
+	Whole      bool      `json:"whole,omitempty"`   // the engine knows no windows
+	Windows    *Windows  `json:"windows,omitempty"` // the work on a recording sent as a stream
 	CreatedAt  time.Time `json:"created_at,omitzero"`
 	StartedAt  time.Time `json:"started_at,omitzero"`
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 	Result     *Result   `json:"result,omitempty"`
 	Error      string    `json:"error,omitempty"`
+	ErrorCode  string    `json:"error_code,omitempty"`
+	LimitS     int       `json:"limit_s,omitempty"` // the length that was exceeded
+}
+
+// Windows is how far the work on a long recording is: everything that a restart must not
+// do again.
+type Windows struct {
+	LengthS  float64 `json:"length_s"` // of one window; the setting may change under way
+	OverlapS float64 `json:"overlap_s"`
+	TotalS   float64 `json:"total_s,omitempty"` // of the recording; 0 until measured
+	Seek     bool    `json:"seek,omitempty"`
+
+	DoneS    float64       `json:"done_s"` // recognized up to here
+	Count    int           `json:"count"`  // finished windows
+	Complete bool          `json:"complete,omitempty"`
+	Words    []engine.Word `json:"words,omitempty"` // already joined
+	Seams    []int         `json:"seams,omitempty"` // indexes of words where another window begins
+
+	Engine           string `json:"engine,omitempty"`
+	Model            string `json:"model,omitempty"`
+	DetectedLanguage string `json:"detected_language,omitempty"`
+	LatencyMS        int64  `json:"latency_ms,omitempty"`
+
+	Parts []correct.Part `json:"parts,omitempty"` // of the correction
 }
 
 // Unfinished says whether the job still has work to do.

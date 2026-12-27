@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -18,8 +19,8 @@ import (
 	"github.com/selivanov-tech/go-stt/internal/store"
 )
 
-// maxAttempts bounds the starts of one stored job: a recording that kills the worker or
-// the service must not do it forever.
+// maxAttempts bounds the starts of one stored job, or of one window of it: a recording that
+// kills the worker or the service must not do it forever.
 const maxAttempts = 3
 
 const storageAttempts = 3
@@ -42,14 +43,30 @@ type jobView struct {
 	CorrectedText    string           `json:"corrected_text,omitempty"`
 	Correction       *correct.Info    `json:"correction,omitempty"`
 	Error            string           `json:"error,omitempty"`
+	ErrorCode        string           `json:"error_code,omitempty"`
+	LimitS           int              `json:"limit_s,omitempty"`
+	Progress         *progress        `json:"progress,omitempty"`
 	LatencyMS        int64            `json:"latency_ms,omitempty"`
 	DetectedLanguage string           `json:"detected_language,omitempty"`
 	AudioDurationS   float64          `json:"audio_duration_s,omitempty"`
 	Segments         []engine.Segment `json:"segments,omitempty"`
 }
 
+// progress is there for a long recording at work, once its length is known.
+type progress struct {
+	DoneS  int `json:"done_s"`
+	TotalS int `json:"total_s"`
+}
+
 func viewOf(j job.Job) jobView {
-	v := jobView{ID: j.ID, Status: j.Status, Engine: j.Params.Engine, Error: j.Error}
+	v := jobView{ID: j.ID, Status: j.Status, Engine: j.Params.Engine, Error: j.Error, ErrorCode: j.ErrorCode, LimitS: j.LimitS}
+	if w := j.Windows; w != nil && w.TotalS > 0 {
+		total := int(math.Ceil(w.TotalS))
+		v.Progress = &progress{DoneS: min(int(w.DoneS), total), TotalS: total}
+		if w.Complete {
+			v.Progress.DoneS = total
+		}
+	}
 	if r := j.Result; r != nil {
 		v.Engine, v.Model, v.Text = r.Engine, r.Model, r.Text
 		v.CorrectedText, v.Correction = r.CorrectedText, r.Correction
@@ -176,9 +193,13 @@ func (s *Server) ticketOf(id string) *limit.Ticket {
 	return s.gate.Reserve(limit.Low)
 }
 
-// attempt waits for a slot and runs the job once. It returns true when the job should
-// go to the end of the line and be tried again.
+// attempt waits for a slot and does one piece of the job: the whole transcription, or one
+// window of a long recording. It returns true when the job has more to do.
 func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) (again bool) {
+	windowed := s.inWindows(ctx, j)
+	if windowed && j.Windows != nil && j.Windows.Complete {
+		return s.finishLong(ctx, j)
+	}
 	from := origin("job", j.Consumer)
 	durable := s.cfg.Durable()
 	var patience time.Duration
@@ -190,21 +211,32 @@ func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) 
 		defer cancel()
 		defer context.AfterFunc(s.work.Stopping(), cancel)()
 	}
-	waited, err := waitForSlot(waitCtx, ticket)
+	if j.Windows != nil && j.Windows.Count > 0 {
+		ticket.SetPriority(limit.Long)
+	}
+	wait := ticket.Wait
+	if j.Suspect {
+		wait = ticket.WaitAlone
+	}
+	waited, err := waitForSlot(waitCtx, wait)
 	if durable {
-		// During a clean stop a stored job stays queued for the next start.
+		// During a clean stop a stored job stays as it is for the next start.
 		if err != nil || !s.work.Enter() {
 			return false
 		}
 		defer s.work.Leave()
 	}
+	defer ticket.Done()
 	if err != nil {
 		logFailure(from, err)
-		s.finish(ctx, j, nil, err.Error())
+		s.fail(ctx, j, codeEngineError, err.Error())
 		return false
 	}
 
-	j.Status, j.StartedAt = job.StatusRunning, time.Now()
+	j.Status = job.StatusRunning
+	if j.StartedAt.IsZero() || !windowed {
+		j.StartedAt = time.Now()
+	}
 	j.Attempts++
 	// Stored before the call: the count must survive whatever the recording does.
 	if !s.save(ctx, *j) {
@@ -214,36 +246,80 @@ func (s *Server) attempt(ctx context.Context, ticket *limit.Ticket, j *job.Job) 
 	if j.Attempts > 1 {
 		attrs = append(attrs, "attempt", j.Attempts)
 	}
+	if windowed {
+		return s.nextWindow(ctx, ticket, j, attrs, patience)
+	}
 	audio, err := s.audioOf(ctx, j.Audio)
 	if err != nil {
 		slog.Error("job audio not read", append(from, "err", err)...)
-		s.finish(ctx, j, nil, "the stored audio cannot be read")
+		s.fail(ctx, j, codeEngineError, "the stored audio cannot be read")
 		return false
 	}
 	out, err := s.transcribe(ctx, ticket, attrs, audio, j.Params, patience)
 	switch {
 	case err == nil:
 		s.finish(ctx, j, &out, "")
-	case durable && errors.Is(err, context.Canceled):
-		// A clean stop ran out of time. That is not the fault of the recording.
-		j.Status, j.StartedAt = job.StatusQueued, time.Time{}
-		j.Attempts--
-		s.save(ctx, *j)
+	case s.interrupted(err):
+		s.putBack(ctx, j)
 	case durable && engine.Lost(err) && j.Attempts < maxAttempts:
-		j.Status = job.StatusQueued
+		j.Status, j.Suspect = job.StatusQueued, true
 		return s.save(ctx, *j)
 	case durable && engine.Lost(err):
-		s.finish(ctx, j, nil, fmt.Sprintf("gave up after %d attempts: %v", j.Attempts, err))
+		s.fail(ctx, j, codeGaveUp, fmt.Sprintf("gave up after %d attempts: %v", j.Attempts, err))
 	default:
-		s.finish(ctx, j, nil, err.Error())
+		s.fail(ctx, j, workerCode(err), err.Error())
 	}
 	return false
+}
+
+// inWindows says whether a job goes window by window: a recording from a stream that the
+// worker can open itself. Without a shared folder it goes whole, inside the request.
+func (s *Server) inWindows(ctx context.Context, j *job.Job) bool {
+	if j.Windows != nil {
+		return true
+	}
+	if !j.Audio.Raw || j.Whole {
+		return false
+	}
+	_, err := s.audio.Link(ctx, j.Audio.Key)
+	return err == nil
+}
+
+// interrupted says that a clean stop ended the call, not the recording: it ran out of
+// time, or the worker was stopped as well.
+func (s *Server) interrupted(err error) bool {
+	return s.cfg.Durable() &&
+		(errors.Is(err, context.Canceled) || engine.Lost(err) && s.work.Stopping().Err() != nil)
+}
+
+// putBack leaves the job for the next start without counting the attempt.
+func (s *Server) putBack(ctx context.Context, j *job.Job) {
+	j.Status, j.StartedAt = job.StatusQueued, time.Time{}
+	j.Attempts--
+	s.save(ctx, *j)
+}
+
+// workerCode names a failure of the engine for the client.
+func workerCode(err error) string {
+	var we *engine.WorkerError
+	if errors.As(err, &we) {
+		switch we.Code {
+		case http.StatusBadRequest:
+			return codeUnreadable
+		case http.StatusRequestEntityTooLarge:
+			return codeTooLong
+		}
+	}
+	return codeEngineError
 }
 
 func (s *Server) audioOf(ctx context.Context, a job.Audio) (engine.AudioRef, error) {
 	ref := engine.AudioRef{URL: a.URL, Path: a.Path}
 	if a.Key == "" {
 		return ref, nil
+	}
+	if link, err := s.audio.Link(ctx, a.Key); a.Raw && err == nil {
+		return link, nil
 	}
 	err := retryStorage(ctx, func() (err error) {
 		ref.Base64, err = s.inline(ctx, a)
@@ -273,6 +349,11 @@ func (s *Server) inline(ctx context.Context, a job.Audio) (string, error) {
 	return text.String(), err
 }
 
+func (s *Server) fail(ctx context.Context, j *job.Job, code, problem string) {
+	j.ErrorCode = code
+	s.finish(ctx, j, nil, problem)
+}
+
 // finish stores the outcome and then deletes the audio, in this order: a job without an
 // outcome still needs it. out is nil for a failed job.
 func (s *Server) finish(ctx context.Context, j *job.Job, out *job.Result, problem string) {
@@ -283,6 +364,7 @@ func (s *Server) finish(ctx context.Context, j *job.Job, out *job.Result, proble
 	j.Result, j.Error, j.FinishedAt = out, clip(problem), time.Now()
 	key := j.Audio.Key
 	j.Audio = job.Audio{Key: key} // a URL can carry a signature
+	j.Windows, j.Suspect = nil, false
 	if !s.save(ctx, *j) {
 		return
 	}

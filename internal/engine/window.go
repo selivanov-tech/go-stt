@@ -16,9 +16,9 @@ import (
 // ErrNoWindows means that the engine cannot recognize a piece of a recording.
 var ErrNoWindows = errors.New("the engine does not recognize a recording in pieces")
 
-// errOldWorker: a worker that does not know the window fields ignores them and
+// ErrOldWorker: a worker that does not know the window fields ignores them and
 // recognizes the whole recording every time. Its answer must never pass for a window.
-var errOldWorker = errors.New("the worker did not confirm the window: it is too old for long recordings")
+var ErrOldWorker = errors.New("the worker did not confirm the window: it is too old for long recordings")
 
 // Word is one word with its time from the start of the whole recording, in seconds.
 type Word struct {
@@ -83,7 +83,7 @@ func (e *PythonEngine) Window(ctx context.Context, path string, opts Options, w 
 		return WindowResult{}, err
 	}
 	if !same(out.OffsetS, w.OffsetS) || !same(out.DurationS, w.DurationS) || out.EndOfAudio == nil {
-		return WindowResult{}, errOldWorker
+		return WindowResult{}, ErrOldWorker
 	}
 	res := WindowResult{
 		Words: out.Words, Engine: out.Engine, Model: out.Model, DetectedLanguage: out.DetectedLanguage,

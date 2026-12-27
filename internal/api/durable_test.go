@@ -390,7 +390,10 @@ func TestFinishedJobsExpireOnlyInTheDirectory(t *testing.T) {
 				return false
 			}}
 			s := startOn(t, cfg, b, worker, worker)
-			_, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
+			code, _, submitted := post(t, s.URL+"/v1/jobs", validBody)
+			if code != http.StatusAccepted {
+				t.Fatalf("submit = %d %v", code, submitted)
+			}
 			at := <-finished
 			status := func() int {
 				code, _, _ := call(t, http.MethodGet, s.URL+"/v1/jobs/"+submitted["job_id"].(string), "")

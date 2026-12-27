@@ -54,6 +54,7 @@ func send(t *testing.T, req *http.Request, headers ...string) (int, http.Header,
 	defer func() { _ = resp.Body.Close() }()
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 	return resp.StatusCode, resp.Header, out
 }
 
@@ -205,6 +206,7 @@ func TestExpectContinueSendsNothingInVain(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		var out map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 		return strings.TrimSpace(line), out
 	}
 	token := "Authorization: Bearer " + botToken

@@ -212,6 +212,7 @@ func (p *process) call(method, path, body string) (int, http.Header, map[string]
 	defer func() { _ = resp.Body.Close() }()
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 	return resp.StatusCode, resp.Header, out
 }
 

@@ -48,7 +48,8 @@ func startServer(t *testing.T, cfg config.Config, worker, llm http.HandlerFunc) 
 }
 
 func recognize(text string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // an answer before the end of a long body can break the connection
 		_ = json.NewEncoder(w).Encode(map[string]any{"text": text, "engine": "mock", "latency_ms": 1})
 	}
 }
@@ -72,6 +73,7 @@ func post(t *testing.T, url, body string) (int, http.Header, map[string]any) {
 	defer func() { _ = resp.Body.Close() }()
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 	return resp.StatusCode, resp.Header, out
 }
 
@@ -88,6 +90,7 @@ func waitJob(t *testing.T, base string, id any) map[string]any {
 		}
 		var out map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 		_ = resp.Body.Close()
 		if out["status"] == "done" || out["status"] == "failed" {
 			return out
@@ -131,7 +134,10 @@ func TestCorrection(t *testing.T) {
 	for _, tc := range cases {
 		for _, route := range routes {
 			t.Run(tc.name+route, func(t *testing.T) {
-				cfg := config.Config{QueueWorkers: 1, CorrectAPIKey: tc.key, CorrectTimeout: 200 * time.Millisecond}
+				cfg := config.Config{QueueWorkers: 1, CorrectAPIKey: tc.key, CorrectTimeout: patience}
+				if tc.name == "timeout" {
+					cfg.CorrectTimeout = 200 * time.Millisecond
+				}
 				ts := startServer(t, cfg, recognize(tc.text), tc.llm)
 				out := result(t, ts.URL, route, `{"audio_base64":"`+audioB64+`","correct":true}`)
 
@@ -383,6 +389,7 @@ func TestVersion(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	var out map[string]string
 	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_, _ = io.Copy(io.Discard, resp.Body) // or the connection is not used again
 	if resp.StatusCode != http.StatusOK || out["commit"] != "dev" || out["build_time"] != "unknown" {
 		t.Fatalf("version = %d %v", resp.StatusCode, out)
 	}

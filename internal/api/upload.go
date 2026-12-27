@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/job"
@@ -33,6 +34,12 @@ const (
 	codeQueueFull        = "queue_full"
 	codeStopping         = "stopping"
 	codeStorageFailed    = "storage_failed"
+
+	// Of a failed job.
+	codeTooLong     = "too_long"
+	codeUnreadable  = "unreadable_audio"
+	codeGaveUp      = "gave_up"
+	codeEngineError = "engine_error"
 )
 
 const (
@@ -132,6 +139,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	ticket, err := s.gate.Enter(limit.Low)
 	if err != nil {
+		release()
 		s.refuse(w, r, refuseFull)
 		return
 	}
@@ -152,7 +160,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		slog.Error("job not accepted", append(origin("job", j.Consumer), "err", err)...)
 		problem = refuseStorage
 	}
+	// Before the answer: the client may try again at once, while the rest of this body is
+	// still being thrown away.
 	ticket.Leave()
+	release()
 	if body.err != nil { // nothing more will come, so there is nothing to wait for
 		slog.Warn("request refused", append(origin("job", j.Consumer), "reason", problem.code)...)
 		w.Header().Set("Connection", "close")
@@ -259,7 +270,7 @@ func (s *Server) claim(r *http.Request, req transcribeRequest) (id string, relea
 	if _, taken := s.arriving.LoadOrStore(id, true); taken {
 		return "", nil, nil, refuseUploads
 	}
-	release = func() { s.arriving.Delete(id) }
+	release = sync.OnceFunc(func() { s.arriving.Delete(id) }) // a second call could end the arrival of another request
 	// The other request may have ended between the two steps.
 	if existing, problem = s.jobWithKey(r.Context(), id, req); existing != nil || problem != nil {
 		release()
