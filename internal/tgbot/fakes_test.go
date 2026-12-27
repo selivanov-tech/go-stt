@@ -21,6 +21,8 @@ const (
 	friend2  = int64(700100201)
 	stranger = int64(800300400)
 	audioRaw = "OggS fake audio bytes"
+
+	testMaxFile = int64(20 << 20)
 )
 
 // apiCall is one request the fake Telegram got.
@@ -372,6 +374,7 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 		Token:        NewSecret(testToken),
 		AllowedChats: []int64{friend},
 		STTURL:       r.stt.URL,
+		MaxFile:      testMaxFile,
 		Language:     "ru",
 		Workers:      2,
 		QueuePerChat: 10,

@@ -76,19 +76,28 @@ type Bot struct {
 	lastTask  int
 }
 
-func New(cfg Config, log *slog.Logger) *Bot { return newBot(cfg, log, telegramAPI) }
+func New(cfg Config, log *slog.Logger) *Bot {
+	if cfg.LocalAPIURL != "" {
+		return newBot(cfg, log, cfg.LocalAPIURL)
+	}
+	return newBot(cfg, log, telegramAPI)
+}
 
-// newBot lets tests put a fake server in place of Telegram. The address is not a
-// setting: a wrong value would send the token to somebody else's server.
+// newBot lets tests put a fake server in place of api.telegram.org. That address is not
+// a setting: a wrong value would send the token to somebody else's server.
 func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 	allowed := make(map[int64]bool, len(cfg.AllowedChats))
 	for _, id := range cfg.AllowedChats {
 		allowed[id] = true
 	}
+	tg := newTelegram(apiBase, cfg.Token)
+	if cfg.LocalAPIURL != "" {
+		tg.client = newLocalHTTPClient()
+	}
 	return &Bot{
 		cfg:      cfg,
 		log:      log,
-		tg:       newTelegram(apiBase, cfg.Token),
+		tg:       tg,
 		stt:      newSTT(cfg.STTURL, cfg.STTToken),
 		allowed:  allowed,
 		refusals: newRefusals(),
@@ -99,7 +108,7 @@ func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 
 // Run serves messages until ctx is cancelled, then finishes what it has accepted. What
 // it cannot finish in time stays unconfirmed, so the next start gets it from Telegram
-// again. Run returns an error only when Telegram rejects the token.
+// again. Run returns an error only when Telegram rejects the token or its address is refused.
 func (b *Bot) Run(ctx context.Context) error {
 	if len(b.allowed) == 0 {
 		b.log.Warn("TGBOT_ALLOWED_CHATS is empty: every chat will be refused")
@@ -155,6 +164,9 @@ func (b *Bot) poll(ctx, work context.Context) error {
 			}
 			wait := backoff
 			if ce := asCallError(err); ce != nil {
+				if ce.kind == kindAddress {
+					return fmt.Errorf("the Bot API server must be on this machine or in a private network: %w", err)
+				}
 				switch ce.code {
 				case http.StatusUnauthorized, http.StatusNotFound:
 					return fmt.Errorf("telegram rejected the bot token: %w", err)
@@ -279,8 +291,8 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 	switch {
 	case t.rec == nil:
 		r = result{reply: textHelp, outcome: "not_audio"}
-	case t.rec.Size > maxFileBytes:
-		r = result{reply: textTooBig, outcome: "too_big"}
+	case t.rec.Size > b.cfg.MaxFile:
+		r = result{reply: tooBigText(b.cfg.MaxFile), outcome: "too_big"}
 	case b.tooLong(t.rec):
 		r = result{reply: tooLongText(b.cfg.MaxAudio), outcome: "too_long"}
 	default:
@@ -430,7 +442,7 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 
 	audio, err := b.fetch(ctx, t.rec)
 	if err != nil {
-		r = failure(ctx, err, result{})
+		r = b.failure(ctx, err, result{})
 		if r.outcome == "failed" && isRetryable(err) {
 			r.gaveUp, r.left = true, b.leave(err)
 			if !r.left {
@@ -443,7 +455,7 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 	job, resent, err := b.recognise(ctx, jobRequest(audio, b.cfg.Language))
 	r.resent = resent
 	if err != nil {
-		return failure(ctx, err, r)
+		return b.failure(ctx, err, r)
 	}
 
 	r.correction = knownCorrection(job.Correction.Status)
@@ -461,14 +473,14 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 }
 
 // failure picks the reply for an error.
-func failure(ctx context.Context, err error, r result) result {
+func (b *Bot) failure(ctx context.Context, err error, r result) result {
 	r.err = err
 	ce := asCallError(err)
 	switch {
 	case ctx.Err() != nil:
 		r.left, r.outcome = true, "shutdown"
 	case ce != nil && ce.tooBig:
-		r.reply, r.outcome = textTooBig, "too_big"
+		r.reply, r.outcome = tooBigText(b.cfg.MaxFile), "too_big"
 	case errors.Is(err, errBusy):
 		r.reply, r.outcome = textBusy, "busy"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -506,12 +518,12 @@ func (b *Bot) fetch(ctx context.Context, rec *media) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if file.Size > maxFileBytes {
+	if file.Size > b.cfg.MaxFile {
 		return nil, &callError{op: "telegram getFile", kind: kindHTTP, code: http.StatusRequestEntityTooLarge, tooBig: true}
 	}
 	var audio []byte
 	err = b.retry(ctx, func() (err error) {
-		audio, err = b.tg.download(ctx, file.Path, maxFileBytes)
+		audio, err = b.tg.download(ctx, file.Path, b.cfg.MaxFile)
 		return err
 	})
 	return audio, err

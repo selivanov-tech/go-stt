@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,6 +43,9 @@ func (Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
 type Config struct {
 	Token        Secret
 	AllowedChats []int64       // private chats that get service; empty means nobody
+	LocalAPIURL  string        // base URL of a local Bot API server; empty means api.telegram.org
+	LocalAPIDir  string        // where that server keeps its files, at the same path as there
+	MaxFile      int64         // largest file accepted, in bytes
 	STTURL       string        // go-stt base URL, no trailing slash
 	STTToken     Secret        // bearer token for go-stt; empty means none is sent
 	Language     string        // language sent with every job
@@ -74,6 +78,17 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	sttToken, err := loadSTTToken(get)
 	if err != nil {
 		return Config{}, err
+	}
+	localURL, localDir, err := loadLocalAPI(get)
+	if err != nil {
+		return Config{}, err
+	}
+	maxMB, err := strconv.Atoi(get("TGBOT_MAX_FILE_MB", "20"))
+	if err != nil || maxMB < 1 || maxMB > 2000 {
+		return Config{}, errors.New("TGBOT_MAX_FILE_MB must be a number from 1 to 2000")
+	}
+	if maxMB > cloudMaxMB && localURL == "" {
+		return Config{}, errors.New("TGBOT_MAX_FILE_MB above 20 needs a local Bot API server (TGBOT_LOCAL_API_URL)")
 	}
 	chats, err := parseChats(get("TGBOT_ALLOWED_CHATS", ""))
 	if err != nil {
@@ -113,6 +128,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return Config{
 		Token:        token,
 		AllowedChats: chats,
+		LocalAPIURL:  localURL,
+		LocalAPIDir:  localDir,
+		MaxFile:      int64(maxMB) << 20,
 		STTURL:       sttURL,
 		STTToken:     sttToken,
 		Language:     get("TGBOT_LANGUAGE", "ru"),
@@ -137,6 +155,29 @@ func loadToken(get func(key, def string) string) (Secret, error) {
 		return Secret{}, errors.New("the bot token does not look like a Telegram token")
 	}
 	return NewSecret(value), nil
+}
+
+// loadLocalAPI returns empty strings when the bot uses api.telegram.org. The URL is only
+// half of the protection of the token: see newLocalHTTPClient.
+func loadLocalAPI(get func(key, def string) string) (base, dir string, err error) {
+	base, dir = strings.TrimRight(get("TGBOT_LOCAL_API_URL", ""), "/"), get("TGBOT_LOCAL_API_FILES_DIR", "")
+	if base == "" && dir == "" {
+		return "", "", nil
+	}
+	if base == "" || dir == "" {
+		return "", "", errors.New("set both TGBOT_LOCAL_API_URL and TGBOT_LOCAL_API_FILES_DIR, or neither")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.Host == "" || base != "http://"+u.Host {
+		return "", "", errors.New("TGBOT_LOCAL_API_URL must look like http://host:8081")
+	}
+	if !filepath.IsAbs(dir) {
+		return "", "", errors.New("TGBOT_LOCAL_API_FILES_DIR must be an absolute path")
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return "", "", errors.New("TGBOT_LOCAL_API_FILES_DIR is not a directory the bot can open")
+	}
+	return base, filepath.Clean(dir), nil
 }
 
 // loadSTTToken returns an empty Secret when no token is set: go-stt may run without

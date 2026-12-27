@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"syscall"
 	"time"
 )
 
@@ -17,6 +19,7 @@ const (
 	kindConnection errKind = "connection"
 	kindHTTP       errKind = "http"
 	kindDecode     errKind = "decode"
+	kindAddress    errKind = "public address refused"
 )
 
 // callError is the only error the HTTP helpers return for a failed call. It has no
@@ -55,6 +58,8 @@ func transportError(op string, err error) *callError {
 	kind := kindConnection
 	var ne net.Error
 	switch {
+	case errors.Is(err, errPublicAddress):
+		kind = kindAddress
 	case errors.Is(err, context.Canceled):
 		kind = kindCanceled
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
@@ -92,6 +97,24 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+var errPublicAddress = errors.New("public address")
+
+// newLocalHTTPClient connects only to this machine and to private networks. The check
+// sees the address of the connection itself, after DNS, so neither a mistake in the
+// setting nor a wrong DNS answer sends the bot token to somebody else's server.
+func newLocalHTTPClient() *http.Client {
+	c := newHTTPClient(false)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if ip := ap.Addr().Unmap(); err != nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
+			return errPublicAddress
+		}
+		return nil
+	}}
+	c.Transport.(*http.Transport).DialContext = dialer.DialContext
+	return c
 }
 
 // newHTTPClient never follows redirects: Go would put the previous URL, token

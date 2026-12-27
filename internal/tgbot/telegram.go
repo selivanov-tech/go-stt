@@ -16,8 +16,8 @@ import (
 const (
 	telegramAPI = "https://api.telegram.org"
 
-	// maxFileBytes is what the Bot API lets a bot download.
-	maxFileBytes = 20 << 20
+	// cloudMaxMB is what api.telegram.org lets a bot download.
+	cloudMaxMB = 20
 
 	maxAPIResponse  = 16 << 20
 	callTimeout     = 10 * time.Second

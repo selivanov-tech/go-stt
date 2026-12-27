@@ -300,7 +300,7 @@ func TestBotProcess(t *testing.T) {
 	}
 	cfg := Config{
 		Token: NewSecret(testToken), AllowedChats: []int64{friend, friend2}, STTURL: os.Getenv("TGBOT_TEST_STT"),
-		Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
+		MaxFile: testMaxFile, Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
 	}
 	bot := newBot(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), telegram)
 	bot.timing = testTiming()

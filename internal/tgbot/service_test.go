@@ -155,13 +155,13 @@ func TestWithTheRealService(t *testing.T) {
 
 	t.Run("right token, largest file", func(t *testing.T) {
 		r, log := withService(t, token)
-		r.tg.file = make([]byte, maxFileBytes)
+		r.tg.file = make([]byte, testMaxFile)
 		r.tg.push(friend, map[string]any{"voice": map[string]any{"file_id": "f", "duration": 5}})
 		r.start()
 		if got := r.oneReply().text(); got != "Secret words, in ru." {
 			t.Fatalf("reply = %q", got)
 		}
-		if audioBytes.Load() != maxFileBytes || corrections.Load() != 1 {
+		if audioBytes.Load() != testMaxFile || corrections.Load() != 1 {
 			t.Fatalf("the worker got %d bytes, the LLM %d calls", audioBytes.Load(), corrections.Load())
 		}
 		if !strings.Contains(log.String(), "consumer=bot") {
@@ -173,7 +173,7 @@ func TestWithTheRealService(t *testing.T) {
 	t.Run("wrong token, largest file", func(t *testing.T) {
 		r, log := withService(t, newServiceToken(t))
 		before := transcriptions.Load()
-		r.tg.file = make([]byte, maxFileBytes)
+		r.tg.file = make([]byte, testMaxFile)
 		r.tg.push(friend, map[string]any{"voice": map[string]any{"file_id": "f"}})
 		r.start()
 		if got := r.oneReply().text(); got != textFailed {

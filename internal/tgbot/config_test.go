@@ -28,7 +28,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.Token.reveal() != testToken || len(cfg.AllowedChats) != 0 || cfg.STTURL != "http://127.0.0.1:8080" ||
 		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" ||
-		cfg.QueuePerChat != 10 || cfg.QueueTotal != 30 || cfg.DrainTimeout != time.Minute {
+		cfg.QueuePerChat != 10 || cfg.QueueTotal != 30 || cfg.DrainTimeout != time.Minute ||
+		cfg.LocalAPIURL != "" || cfg.LocalAPIDir != "" || cfg.MaxFile != 20<<20 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -79,6 +80,15 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 		"queue per chat":     {"TGBOT_TOKEN": testToken, "TGBOT_QUEUE_PER_CHAT": "0"},
 		"queue total":        {"TGBOT_TOKEN": testToken, "TGBOT_QUEUE_TOTAL": "51"},
 		"drain timeout":      {"TGBOT_TOKEN": testToken, "TGBOT_DRAIN_TIMEOUT": "-1s"},
+		"local url alone":    {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://" + bad},
+		"local dir alone":    {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_FILES_DIR": "/" + bad},
+		"local url https":    {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "https://" + bad, "TGBOT_LOCAL_API_FILES_DIR": "/"},
+		"local url path":     {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://host/" + bad, "TGBOT_LOCAL_API_FILES_DIR": "/"},
+		"local url user":     {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://" + bad + "@host", "TGBOT_LOCAL_API_FILES_DIR": "/"},
+		"local dir relative": {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://host", "TGBOT_LOCAL_API_FILES_DIR": bad},
+		"local dir missing":  {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://host", "TGBOT_LOCAL_API_FILES_DIR": "/nonexistent/" + bad},
+		"file size":          {"TGBOT_TOKEN": testToken, "TGBOT_MAX_FILE_MB": "0"},
+		"file size in cloud": {"TGBOT_TOKEN": testToken, "TGBOT_MAX_FILE_MB": "21"},
 		"max audio":          {"TGBOT_TOKEN": testToken, "TGBOT_MAX_AUDIO_SECONDS": "-1"},
 	}
 	for name, vars := range cases {
@@ -93,6 +103,29 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLocalAPISettings(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := LoadConfig(env(map[string]string{
+		"TGBOT_TOKEN":               testToken,
+		"TGBOT_LOCAL_API_URL":       "http://bot-api:8081/",
+		"TGBOT_LOCAL_API_FILES_DIR": dir + "/",
+		"TGBOT_MAX_FILE_MB":         "300",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LocalAPIURL != "http://bot-api:8081" || cfg.LocalAPIDir != dir || cfg.MaxFile != 300<<20 {
+		t.Fatalf("unexpected values: %+v", cfg)
+	}
+	if got := New(cfg, slog.New(slog.DiscardHandler)).tg.base; got != cfg.LocalAPIURL {
+		t.Fatalf("the bot talks to %q", got)
+	}
+	cfg.LocalAPIURL = ""
+	if got := New(cfg, slog.New(slog.DiscardHandler)).tg.base; got != "https://api.telegram.org" {
+		t.Fatalf("the bot talks to %q", got)
 	}
 }
 

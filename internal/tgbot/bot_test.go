@@ -305,9 +305,9 @@ func (r *rig) refusedEarly() {
 
 func TestBigFileIsRefusedBeforeDownload(t *testing.T) {
 	r := newRig(t, nil)
-	r.tg.push(friend, map[string]any{"audio": map[string]any{"file_id": "f", "file_size": maxFileBytes + 1}})
+	r.tg.push(friend, map[string]any{"audio": map[string]any{"file_id": "f", "file_size": testMaxFile + 1}})
 	r.start()
-	if got := r.oneReply().text(); got != textTooBig {
+	if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 		t.Fatalf("reply = %q", got)
 	}
 	r.refusedEarly()
@@ -327,7 +327,7 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 		})
 		r.tg.push(friend, unsized)
 		r.start()
-		if got := r.oneReply().text(); got != textTooBig {
+		if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 			t.Fatalf("reply = %q", got)
 		}
 		if len(r.tg.made("download")) != 0 || len(r.stt.submitted()) != 0 {
@@ -343,14 +343,14 @@ func TestBigFileOfUnknownSize(t *testing.T) {
 			}
 			if method == "download" {
 				w.(http.Flusher).Flush() // no Content-Length
-				_, _ = w.Write(make([]byte, maxFileBytes+1))
+				_, _ = w.Write(make([]byte, testMaxFile+1))
 				return true
 			}
 			return false
 		})
 		r.tg.push(friend, unsized)
 		r.start()
-		if got := r.oneReply().text(); got != textTooBig {
+		if got := r.oneReply().text(); got != tooBigText(testMaxFile) {
 			t.Fatalf("reply = %q", got)
 		}
 		if len(r.stt.submitted()) != 0 {
