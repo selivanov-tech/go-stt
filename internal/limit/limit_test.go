@@ -147,3 +147,163 @@ func TestReserveGoesBeyondTheBound(t *testing.T) {
 	second.Leave()
 	enter(t, g, High)
 }
+
+// started runs Wait in the background and reports when the slot is there.
+func started(t *testing.T, ticket *Ticket, wait func(context.Context) error) <-chan struct{} {
+	t.Helper()
+	out := make(chan struct{})
+	go func() {
+		if wait(context.Background()) == nil {
+			close(out)
+		}
+	}()
+	return out
+}
+
+func inLine(t *testing.T, g *Gate, p Priority, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		g.mu.Lock()
+		got := len(g.waiting[p])
+		g.mu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d wait in line %d, want %d", got, p, n)
+		}
+	}
+}
+
+func running(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestLongLeavesASlotForOthers(t *testing.T) {
+	g := New(4, 20)
+	g.LimitLong(3)
+	var long []*Ticket
+	var turns []<-chan struct{}
+	for i := range 5 {
+		ticket := enter(t, g, Long)
+		long = append(long, ticket)
+		turns = append(turns, started(t, ticket, ticket.Wait))
+		if i < 3 {
+			<-turns[i]
+		}
+	}
+	inLine(t, g, Long, 2)
+	short := enter(t, g, Low)
+	if err := short.Wait(context.Background()); err != nil { // at once: the fourth slot is free
+		t.Fatal(err)
+	}
+
+	// With every slot taken, a short one goes before the long ones that came earlier.
+	next := enter(t, g, Low)
+	nextTurn := started(t, next, next.Wait)
+	inLine(t, g, Low, 1)
+	long[0].Done()
+	<-nextTurn
+	inLine(t, g, Long, 2)
+	if running(turns[3]) || running(turns[4]) {
+		t.Fatal("a long one took the slot of a short one")
+	}
+	short.Done()
+	next.Done()
+	for !running(turns[3]) && !running(turns[4]) {
+		time.Sleep(time.Millisecond)
+	}
+	inLine(t, g, Long, 1)
+}
+
+func TestAloneRunsWithoutOthers(t *testing.T) {
+	g := New(3, 20)
+	first, second := enter(t, g, Low), enter(t, g, Long)
+	for _, ticket := range []*Ticket{first, second} {
+		if err := ticket.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	suspect := enter(t, g, Long)
+	suspectTurn := started(t, suspect, suspect.WaitAlone)
+	inLine(t, g, alone, 1)
+	sync := enter(t, g, High)
+	syncTurn := started(t, sync, sync.Wait)
+	inLine(t, g, High, 1)
+	first.Done()
+	inLine(t, g, alone, 1) // the second one still runs
+	if running(suspectTurn) || running(syncTurn) {
+		t.Fatal("somebody runs beside a request that waits to be alone")
+	}
+	second.Done()
+	<-suspectTurn
+	inLine(t, g, High, 1)
+	if running(syncTurn) {
+		t.Fatal("somebody runs beside a request that must be alone")
+	}
+	suspect.Done()
+	<-syncTurn
+
+	// One that gives up its turn must not block the others.
+	ctx, cancel := context.WithCancel(context.Background())
+	quitter := enter(t, g, Low)
+	got := make(chan error)
+	go func() { got <- quitter.WaitAlone(ctx) }()
+	inLine(t, g, alone, 1)
+	third := enter(t, g, Low)
+	thirdTurn := started(t, third, third.Wait)
+	inLine(t, g, Low, 1)
+	cancel()
+	<-got
+	<-thirdTurn
+}
+
+// All lines at once, with cancellation: the bounds hold and nothing is lost.
+func TestBoundsHoldInARace(t *testing.T) {
+	const slots, maxLong = 4, 3
+	g := New(slots, 400)
+	g.LimitLong(maxLong)
+	var all, long, solo atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 400 {
+		p := Priority(i % 3)
+		ticket := enter(t, g, p)
+		wg.Go(func() {
+			defer ticket.Leave()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(20+i%200)*time.Millisecond)
+			defer cancel()
+			wait, isAlone := ticket.Wait, i%20 == 0
+			if isAlone {
+				wait = ticket.WaitAlone
+			}
+			if wait(ctx) != nil {
+				return
+			}
+			defer ticket.Done()
+			n := all.Add(1)
+			defer all.Add(-1)
+			if n > slots || isAlone && n > 1 || !isAlone && solo.Load() > 0 {
+				t.Errorf("%d run at once, alone: %v", n, isAlone)
+			}
+			if isAlone {
+				solo.Add(1)
+				defer solo.Add(-1)
+			} else if p == Long {
+				if n := long.Add(1); n > maxLong {
+					t.Errorf("%d long ones run at once", n)
+				}
+				defer long.Add(-1)
+			}
+			time.Sleep(time.Millisecond)
+		})
+	}
+	wg.Wait()
+	if g.slots != slots || g.long != 0 || g.solo || g.places != slots+400 {
+		t.Fatalf("after all: slots %d, long %d, solo %v, places %d", g.slots, g.long, g.solo, g.places)
+	}
+}

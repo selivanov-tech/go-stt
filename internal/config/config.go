@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,6 +31,17 @@ const DefaultCorrectTimeout = 60 * time.Second
 const (
 	DefaultJobTTL       = time.Hour
 	DefaultDrainTimeout = 30 * time.Second
+
+	// Long recordings, sent as a stream and recognized in windows.
+	DefaultMaxUploadMB     = 300
+	DefaultMaxJobSeconds   = 9000
+	DefaultWindowSeconds   = 120
+	DefaultOverlapSeconds  = 10
+	DefaultWindowTimeout   = 3 * time.Minute
+	DefaultCorrectParallel = 4
+
+	// MaxInlineUploadMB is what fits into a request to the worker as base64.
+	MaxInlineUploadMB = 24
 )
 
 // StoreDir is the STT_STORE value that keeps jobs and audio in DataDir.
@@ -41,6 +53,7 @@ type Config struct {
 	DefaultEngine   string  // engine spec used when a request omits one
 	Store           string  // job store: memory | dir (sqlite and postgres are stubs)
 	DataDir         string  // where the dir store keeps jobs and audio
+	WorkerAudioDir  string  // where the worker sees the audio folder of DataDir; empty: it does not
 	WorkerURL       string  // Python model-worker base URL (local profile)
 	WorkerCmd       string  // optional command to autostart the worker
 	WorkerDir       string  // working dir for the worker command
@@ -51,10 +64,18 @@ type Config struct {
 	JobTTL          time.Duration // how long the dir store keeps a finished job
 	DrainTimeout    time.Duration // cap for a clean stop
 
+	MaxUploadMB    int           // size of a recording sent as a stream, MiB
+	MaxJobSeconds  int           // length of a recording that is recognized in windows
+	WindowSeconds  int           // one piece of a long recording
+	OverlapSeconds int           // what neighbouring windows share
+	WindowTimeout  time.Duration // cap for one window
+	LongWindows    int           // windows of long recordings at once; 0: one less than QueueWorkers
+
 	CorrectAPIKey    string        // LLM key; empty means correction is unavailable. Never log it.
 	CorrectModel     string        // chat model that corrects transcripts
 	CorrectBaseURL   string        // OpenAI-compatible API base, without /chat/completions
 	CorrectTimeout   time.Duration // cap for one LLM call
+	CorrectParallel  int           // parts of long texts corrected at once
 	CorrectProviders []string      // upstream providers allowed to serve the model; empty means any
 
 	Tokens auth.Tokens // consumers of /v1/*; empty means no authentication
@@ -67,6 +88,18 @@ func Load() Config {
 	buffer, bufferErr := intSetting("STT_QUEUE_BUFFER", 256, 0)
 	jobTTL, jobTTLErr := durationSetting("STT_JOB_TTL", DefaultJobTTL)
 	drain, drainErr := durationSetting("STT_DRAIN_TIMEOUT", DefaultDrainTimeout)
+	maxJob, maxJobErr := intSetting("STT_MAX_JOB_SECONDS", DefaultMaxJobSeconds, 1)
+	window, windowErr := intSetting("STT_WINDOW_SECONDS", DefaultWindowSeconds, 10)
+	overlap, overlapErr := intSetting("STT_WINDOW_OVERLAP_SECONDS", DefaultOverlapSeconds, 2)
+	windowTimeout, windowTimeoutErr := durationSetting("STT_WINDOW_TIMEOUT", DefaultWindowTimeout)
+	long, longErr := intSetting("STT_LONG_WINDOWS", 0, 1)
+	parallel, parallelErr := intSetting("STT_CORRECT_PARALLEL", DefaultCorrectParallel, 1)
+	workerAudioDir := os.Getenv("STT_WORKER_AUDIO_DIR")
+	uploadDefault := DefaultMaxUploadMB
+	if workerAudioDir == "" {
+		uploadDefault = MaxInlineUploadMB
+	}
+	upload, uploadErr := intSetting("STT_MAX_UPLOAD_MB", uploadDefault, 1)
 	tokens, tokensErr := loadTokens()
 	return Config{
 		Addr:            getenv("STT_ADDR", "127.0.0.1:8080"),
@@ -74,6 +107,7 @@ func Load() Config {
 		DefaultEngine:   getenv("STT_DEFAULT_ENGINE", "python:mock"),
 		Store:           getenv("STT_STORE", "memory"),
 		DataDir:         os.Getenv("STT_DATA_DIR"),
+		WorkerAudioDir:  workerAudioDir,
 		WorkerURL:       getenv("STT_WORKER_URL", "http://127.0.0.1:8090"),
 		WorkerCmd:       getenv("STT_WORKER_CMD", ""),
 		WorkerDir:       getenv("STT_WORKER_DIR", "../py-stt"),
@@ -84,14 +118,23 @@ func Load() Config {
 		JobTTL:          jobTTL,
 		DrainTimeout:    drain,
 
+		MaxUploadMB:    upload,
+		MaxJobSeconds:  maxJob,
+		WindowSeconds:  window,
+		OverlapSeconds: overlap,
+		WindowTimeout:  windowTimeout,
+		LongWindows:    long,
+
 		CorrectAPIKey:    strings.TrimSpace(os.Getenv("STT_CORRECT_API_KEY")),
 		CorrectModel:     getenv("STT_CORRECT_MODEL", "deepseek/deepseek-v4.1-flash-1214"),
 		CorrectBaseURL:   getenv("STT_CORRECT_BASE_URL", "https://openrouter.ai/api/v1"),
 		CorrectTimeout:   durationDefault(getenv("STT_CORRECT_TIMEOUT", ""), DefaultCorrectTimeout),
+		CorrectParallel:  parallel,
 		CorrectProviders: splitList(os.Getenv("STT_CORRECT_PROVIDERS")),
 
-		Tokens:  tokens,
-		loadErr: errors.Join(workersErr, bufferErr, jobTTLErr, drainErr, tokensErr),
+		Tokens: tokens,
+		loadErr: errors.Join(workersErr, bufferErr, jobTTLErr, drainErr, maxJobErr, windowErr, overlapErr,
+			windowTimeoutErr, longErr, parallelErr, uploadErr, tokensErr),
 	}
 }
 
@@ -125,6 +168,9 @@ func (c Config) Validate() error {
 	if c.Store == StoreDir && c.DataDir == "" {
 		return errors.New("STT_STORE=dir needs STT_DATA_DIR")
 	}
+	if err := c.validateLong(); err != nil {
+		return err
+	}
 	durable := c.Durable() || c.Store == "sqlite" || c.Store == "postgres"
 	if c.requiresDurableStore() && !durable {
 		return fmt.Errorf(
@@ -132,6 +178,24 @@ func (c Config) Validate() error {
 				"(the in-memory store loses jobs on restart and grows without bound)",
 			c.Profile,
 		)
+	}
+	return nil
+}
+
+func (c Config) validateLong() error {
+	switch {
+	case c.WorkerAudioDir != "" && !c.Durable():
+		return errors.New("STT_WORKER_AUDIO_DIR needs STT_STORE=dir")
+	case c.WorkerAudioDir != "" && !path.IsAbs(c.WorkerAudioDir):
+		return errors.New("STT_WORKER_AUDIO_DIR must be an absolute path")
+	case c.WorkerAudioDir == "" && c.MaxUploadMB > MaxInlineUploadMB:
+		return fmt.Errorf("STT_MAX_UPLOAD_MB above %d needs STT_WORKER_AUDIO_DIR", MaxInlineUploadMB)
+	case c.WindowSeconds > 600:
+		return errors.New("STT_WINDOW_SECONDS must be 600 or less")
+	case c.OverlapSeconds > c.WindowSeconds/2:
+		return errors.New("STT_WINDOW_OVERLAP_SECONDS must be at most half of STT_WINDOW_SECONDS")
+	case c.LongWindows > c.QueueWorkers:
+		return errors.New("STT_LONG_WINDOWS must not be more than STT_QUEUE_WORKERS")
 	}
 	return nil
 }

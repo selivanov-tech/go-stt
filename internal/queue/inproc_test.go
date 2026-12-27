@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 )
@@ -37,5 +38,26 @@ func TestInProcRunsAllTasks(t *testing.T) {
 	}
 	if err := q.Submit("job"); err == nil {
 		t.Fatal("submit after shutdown should fail")
+	}
+}
+
+func TestInProcHandsOutEveryIDOnce(t *testing.T) {
+	q := NewInProc(4, 100)
+	got := make(chan string, 200)
+	for i := range 100 {
+		if err := q.Submit(fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q.Consume(func(_ context.Context, id string) { got <- id })
+	seen := map[string]bool{}
+	for range 100 {
+		seen[<-got] = true
+	}
+	if err := q.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 100 || len(got) != 0 {
+		t.Fatalf("%d different ids, %d repeated, want 100 and 0", len(seen), len(got))
 	}
 }
