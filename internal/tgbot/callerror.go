@@ -28,6 +28,8 @@ type callError struct {
 	code       int           // HTTP status, for kindHTTP
 	retryAfter time.Duration // what a 429 or 503 asked for
 	tooBig     bool          // Telegram refused the file for its size
+	connected  bool          // there was a connection, so the request may have arrived
+	unsure     bool          // the message may be in the chat: a repeat can be a copy
 }
 
 func (e *callError) Error() string {

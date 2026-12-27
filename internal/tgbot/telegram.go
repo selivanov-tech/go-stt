@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,10 +28,12 @@ type telegram struct {
 	base   string
 	token  Secret
 	client *http.Client
+
+	sendTimeout time.Duration // for one sendMessage; tests shorten it
 }
 
 func newTelegram(base string, token Secret) *telegram {
-	return &telegram{base: base, token: token, client: newHTTPClient(true)}
+	return &telegram{base: base, token: token, client: newHTTPClient(true), sendTimeout: callTimeout}
 }
 
 type update struct {
@@ -93,14 +97,24 @@ func (t *telegram) call(ctx context.Context, timeout time.Duration, method strin
 		return transportError(op, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The error alone does not tell a connection that was never made from an answer that
+	// never came: both can be the same timeout.
+	var connected atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}))
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return transportError(op, err)
+		ce := transportError(op, err)
+		ce.connected = connected.Load()
+		return ce
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponse))
 	if err != nil {
-		return transportError(op, err)
+		ce := transportError(op, err)
+		ce.connected = true
+		return ce
 	}
 
 	var envelope struct {
@@ -122,10 +136,10 @@ func (t *telegram) call(ctx context.Context, timeout time.Duration, method strin
 		}
 	}
 	if decodeErr != nil || !envelope.OK {
-		return &callError{op: op, kind: kindDecode}
+		return &callError{op: op, kind: kindDecode, connected: true}
 	}
 	if out != nil && json.Unmarshal(envelope.Result, out) != nil {
-		return &callError{op: op, kind: kindDecode}
+		return &callError{op: op, kind: kindDecode, connected: true}
 	}
 	return nil
 }
@@ -177,7 +191,11 @@ func (t *telegram) sendMessage(ctx context.Context, chat int64, text string, rep
 	var sent struct {
 		ID int64 `json:"message_id"`
 	}
-	err := t.call(ctx, callTimeout, "sendMessage", params, &sent)
+	err := t.call(ctx, t.sendTimeout, "sendMessage", params, &sent)
+	if ce := asCallError(err); ce != nil {
+		// An HTTP error is an answer: Telegram did not take the message.
+		ce.unsure = ce.connected && ce.kind != kindHTTP
+	}
 	return sent.ID, err
 }
 

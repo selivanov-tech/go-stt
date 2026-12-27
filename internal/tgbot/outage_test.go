@@ -1,7 +1,10 @@
 package tgbot
 
 import (
+	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -237,4 +240,147 @@ func TestReplyDoesNotWaitForTheStatusMessageToGo(t *testing.T) {
 	r.waitFor("only the text in the chat", func() bool {
 		return slices.Equal(r.tg.visible(friend), []string{"Fixed text."})
 	})
+}
+
+// Telegram takes every message and the bot never hears of it.
+func TestLostAnswersOfTelegramGiveFewCopies(t *testing.T) {
+	for kind, lose := range map[string]func(http.ResponseWriter, *http.Request){
+		"connection": func(w http.ResponseWriter, _ *http.Request) { hangUp(w) },
+		"timeout":    func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+	} {
+		t.Run(kind, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.patience = time.Minute
+			r.bot.timing.tgOutage = 10 * time.Second // hundreds of attempts, if nothing else stopped them
+			if kind == "timeout" {
+				r.bot.tg.sendTimeout = 100 * time.Millisecond
+			}
+			r.tg.loseAnswer = func(w http.ResponseWriter, req *http.Request, text string) bool {
+				if text != "Fixed text." {
+					return false
+				}
+				lose(w, req)
+				return true
+			}
+			r.tg.push(friend, voice())
+			r.start()
+			r.settled()
+			copies := 0
+			for _, text := range r.tg.visible(friend) {
+				if text == "Fixed text." {
+					copies++
+				}
+			}
+			t.Logf("%d copies in the chat", copies)
+			if copies < 1 || copies > 4 {
+				t.Fatalf("%d copies in the chat, want 1 to 4", copies)
+			}
+			if log := r.log.String(); !strings.Contains(log, "reply lost") || !strings.Contains(log, "telegram sendMessage: "+kind) {
+				t.Fatalf("the unknown outcome is not in the log:\n%s", log)
+			}
+			r.noLeaks()
+		})
+	}
+}
+
+func TestReplyArrivesAfterThreeBrokenAttempts(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "sendMessage" || n < 2 || n > 4 { // 1 is the status message
+			return false
+		}
+		hangUp(w)
+		return true
+	})
+	r.tg.push(friend, voice())
+	r.start()
+	r.settled()
+	r.statusGone()
+	if got := r.tg.visible(friend); !slices.Equal(got, []string{"Fixed text."}) {
+		t.Fatalf("visible = %q, want the text once", got)
+	}
+}
+
+// Refusals in between do not bring back the attempts already spent.
+func TestRefusalsDoNotAddCopies(t *testing.T) {
+	r := newRig(t, nil)
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		return method == "sendMessage" && n%2 == 0 && badGateway(w)
+	})
+	r.tg.loseAnswer = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
+		hangUp(w)
+		return true
+	}
+	if parts, err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err == nil || parts != 0 {
+		t.Fatalf("send = %d, %v; want an error", parts, err)
+	}
+	if n := len(r.tg.visible(friend)); n != 4 {
+		t.Fatalf("%d copies in the chat, want 4", n)
+	}
+}
+
+type dialError struct{ timeout bool }
+
+func (e dialError) Error() string   { return "no connection" }
+func (e dialError) Timeout() bool   { return e.timeout }
+func (e dialError) Temporary() bool { return true }
+
+// Without a connection Telegram has seen nothing, so these attempts are not counted.
+func TestReplyOutlastsAnOutageWithoutConnections(t *testing.T) {
+	const outage = 10 // attempts, far more than after an unknown outcome
+	for name, timeout := range map[string]bool{"refused": false, "timeout": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			var dials atomic.Int32
+			tr := r.bot.tg.client.Transport.(*http.Transport)
+			dial := tr.DialContext
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if dials.Add(1) <= outage {
+					return nil, &net.OpError{Op: "dial", Net: network, Err: dialError{timeout}}
+				}
+				return dial(ctx, network, addr)
+			}
+			if _, err := r.bot.send(t.Context(), time.Minute, friend, 0, "text"); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.tg.visible(friend); !slices.Equal(got, []string{"text"}) || dials.Load() != outage+1 {
+				t.Fatalf("visible = %q after %d dials, want the text once after %d", got, dials.Load(), outage+1)
+			}
+		})
+	}
+}
+
+// api.telegram.org speaks HTTP/2, where a connection outlives a broken request.
+func TestLostAnswerOverHTTP2IsAnUnknownOutcome(t *testing.T) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("the request came over %s", r.Proto)
+		}
+		panic(http.ErrAbortHandler) // resets the stream
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	tg := newTelegram(ts.URL, NewSecret(testToken))
+	tg.client.Transport.(*http.Transport).TLSClientConfig = ts.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	for range 2 { // over a new connection and over one in use
+		_, err := tg.sendMessage(t.Context(), friend, "text", 0, false)
+		if ce := asCallError(err); ce == nil || !ce.unsure {
+			t.Fatalf("err = %v, want an unknown outcome", err)
+		}
+	}
+}
+
+func TestUnsureAttemptsFitIntoTheLimitOfAReply(t *testing.T) {
+	d := defaultTiming
+	total := callTimeout
+	for i, p := range d.unsurePauses {
+		if i > 0 && p <= d.unsurePauses[i-1] {
+			t.Fatalf("pauses %v do not grow", d.unsurePauses)
+		}
+		total += p + callTimeout
+	}
+	if len(d.unsurePauses) != 3 || total >= d.tgOutage {
+		t.Fatalf("%d attempts in %v, want 4 in less than %v", len(d.unsurePauses)+1, total, d.tgOutage)
+	}
 }
