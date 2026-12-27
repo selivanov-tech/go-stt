@@ -1,6 +1,7 @@
 package tgbot
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -90,6 +91,9 @@ func TestJobOutcomes(t *testing.T) {
 		"done but empty":         {corrected("raw text", " "), raw},
 		"no speech":              {map[string]any{"status": "done", "text": " ", "correction": map[string]any{"status": "skipped"}}, textNoSpeech},
 		"job failed":             {map[string]any{"status": "failed", "error": "worker returned 500"}, textFailed},
+		"gave up":                {map[string]any{"status": "failed", "error_code": "gave_up"}, textFailed},
+		"unreadable":             {map[string]any{"status": "failed", "error_code": "unreadable_audio"}, textNoSound},
+		"too long":               {map[string]any{"status": "failed", "error_code": "too_long", "limit_s": 9000}, tooLongText(9000 * time.Second)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
@@ -158,6 +162,80 @@ func TestStoppingServiceIsWaitedOut(t *testing.T) {
 			t.Fatalf("log:\n%s", r.log)
 		}
 	})
+}
+
+func TestProgressOfALongRecording(t *testing.T) {
+	running := func(done, total int) func(http.ResponseWriter, string, int) {
+		return func(w http.ResponseWriter, _ string, _ int) {
+			_, _ = fmt.Fprintf(w, `{"status":"running","progress":{"done_s":%d,"total_s":%d}}`, done, total)
+		}
+	}
+	r := newRig(t, nil)
+	var state atomic.Pointer[func(http.ResponseWriter, string, int)]
+	set := func(f func(http.ResponseWriter, string, int)) { state.Store(&f) }
+	set(running(0, 7800))
+	r.stt.status = func(w http.ResponseWriter, id string, n int) { (*state.Load())(w, id, n) }
+	r.tg.push(friend, voice())
+	r.start()
+	for _, step := range []struct {
+		done int
+		want string
+	}{
+		{0, "🎧 Распознаю… Готово 0 мин из 2 ч 10 мин."},
+		{2100, "🎧 Распознаю… Готово 35 мин из 2 ч 10 мин."},
+		{7800, "🎧 Распознал, исправляю ошибки…"},
+	} {
+		set(running(step.done, 7800))
+		r.waitFor(step.want, func() bool { return slices.Equal(r.tg.visible(friend), []string{step.want}) })
+	}
+	set(answerJob(corrected("a", "A.")))
+	if got := r.oneReply().text(); got != "A." {
+		t.Fatalf("reply = %q", got)
+	}
+	r.settled()
+	r.statusGone()
+	if got := r.tg.visible(friend); !slices.Equal(got, []string{"A."}) {
+		t.Fatalf("chat = %q", got)
+	}
+}
+
+func TestStatusMessageIsNotEditedTooOften(t *testing.T) {
+	for name, refused := range map[string]bool{"taken": false, "refused with 429": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.bot.timing.progressEvery = 100 * time.Millisecond
+			r.stt.status = func(w http.ResponseWriter, _ string, n int) { // a new state with every answer
+				if n < 300 {
+					_, _ = fmt.Fprintf(w, `{"status":"running","progress":{"done_s":%d,"total_s":90000}}`, n*60)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(corrected("a", "A."))
+			}
+			r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, _ int) bool {
+				if method != "editMessageText" || !refused {
+					return false
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"parameters":{"retry_after":3600}}`))
+				return true
+			})
+			r.patience = time.Minute
+			r.bot.cfg.JobTimeout = time.Minute
+			began := time.Now()
+			r.tg.push(friend, voice())
+			r.start()
+			if got := r.oneReply().text(); got != "A." {
+				t.Fatalf("reply = %q", got)
+			}
+			most := int(time.Since(began) / r.bot.timing.progressEvery)
+			if refused {
+				most = 1
+			}
+			if n := len(r.tg.made("editMessageText")); n < 1 || n > most {
+				t.Fatalf("%d edits in %v, want 1 to %d", n, time.Since(began), most)
+			}
+		})
+	}
 }
 
 func TestLostJobIsSentAgainOnce(t *testing.T) {
@@ -373,7 +451,7 @@ func TestAudioLengthLimit(t *testing.T) {
 			r := newRig(t, limit)
 			r.tg.push(friend, map[string]any{kind: map[string]any{"file_id": "f", "duration": 601}})
 			r.start()
-			if got := r.oneReply().text(); got != "Запись слишком длинная: я принимаю до 10 минут. Пришлите запись покороче или частями." {
+			if got := r.oneReply().text(); got != "Запись слишком длинная: я принимаю до 10 минут. Пришлите её частями." {
 				t.Fatalf("reply = %q", got)
 			}
 			r.refusedEarly()

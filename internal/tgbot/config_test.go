@@ -27,7 +27,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Token.reveal() != testToken || len(cfg.AllowedChats) != 0 || cfg.STTURL != "http://127.0.0.1:8080" ||
-		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 30*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" ||
+		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 90*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" ||
 		cfg.QueuePerChat != 10 || cfg.QueueTotal != 30 || cfg.DrainTimeout != time.Minute ||
 		cfg.LocalAPIURL != "" || cfg.LocalAPIDir != "" || cfg.MaxFile != 20<<20 {
 		t.Fatalf("unexpected defaults: %+v", cfg)

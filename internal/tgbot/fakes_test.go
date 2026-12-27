@@ -363,11 +363,13 @@ func (f *fakeTelegram) unconfirmed() int {
 	return n
 }
 
+func isTemporary(text string) bool { return strings.HasPrefix(text, "🎧") || text == textQueued }
+
 // replies are the messages sent to the user without the temporary ones.
 func (f *fakeTelegram) replies() []apiCall {
 	var out []apiCall
 	for _, c := range f.made("sendMessage", "sendDocument") {
-		if c.text() != textStatus && c.text() != textQueued {
+		if !isTemporary(c.text()) {
 			out = append(out, c)
 		}
 	}
@@ -594,21 +596,22 @@ const shortOutage = 150 * time.Millisecond
 
 func testTiming() timing {
 	return timing{
-		longPoll:     time.Second,
-		backoffMin:   time.Millisecond,
-		backoffMax:   5 * time.Millisecond,
-		retryBase:    time.Millisecond,
-		typingEvery:  5 * time.Millisecond,
-		pollPause:    2 * sameOffsetGap,
-		jobPoll:      2 * time.Millisecond,
-		pauseMax:     10 * time.Millisecond,
-		floodPause:   20 * time.Millisecond,
-		tgOutage:     5 * time.Second,
-		replyLimit:   5 * time.Second,
-		unsurePauses: []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond},
-		sttOutage:    5 * time.Second,
-		confirmLimit: time.Second,
-		grace:        time.Second,
+		longPoll:      time.Second,
+		backoffMin:    time.Millisecond,
+		backoffMax:    5 * time.Millisecond,
+		retryBase:     time.Millisecond,
+		typingEvery:   5 * time.Millisecond,
+		progressEvery: 20 * time.Millisecond,
+		pollPause:     2 * sameOffsetGap,
+		jobPoll:       2 * time.Millisecond,
+		pauseMax:      10 * time.Millisecond,
+		floodPause:    20 * time.Millisecond,
+		tgOutage:      5 * time.Second,
+		replyLimit:    5 * time.Second,
+		unsurePauses:  []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond},
+		sttOutage:     5 * time.Second,
+		confirmLimit:  time.Second,
+		grace:         time.Second,
 	}
 }
 
@@ -662,7 +665,7 @@ func (r *rig) statusGone() {
 	r.tg.mu.Lock()
 	defer r.tg.mu.Unlock()
 	for _, m := range r.tg.shown {
-		if m.text == textStatus || m.text == textQueued {
+		if isTemporary(m.text) {
 			r.t.Fatalf("a temporary message is still there: %q", m.text)
 		}
 	}

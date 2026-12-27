@@ -116,9 +116,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if err != nil || drain < 0 {
 		return Config{}, errors.New("TGBOT_DRAIN_TIMEOUT must be a duration such as 60s, or 0")
 	}
-	jobTimeout, err := time.ParseDuration(get("TGBOT_JOB_TIMEOUT", "30m"))
+	jobTimeout, err := time.ParseDuration(get("TGBOT_JOB_TIMEOUT", "90m"))
 	if err != nil || jobTimeout <= 0 {
-		return Config{}, errors.New("TGBOT_JOB_TIMEOUT must be a positive duration such as 30m")
+		return Config{}, errors.New("TGBOT_JOB_TIMEOUT must be a positive duration such as 90m")
 	}
 	maxSeconds, err := strconv.Atoi(get("TGBOT_MAX_AUDIO_SECONDS", "0"))
 	if err != nil || maxSeconds < 0 {

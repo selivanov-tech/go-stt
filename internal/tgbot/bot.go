@@ -15,21 +15,22 @@ import (
 
 // timing holds every wait of the bot; tests shrink them.
 type timing struct {
-	longPoll     time.Duration // how long Telegram holds an empty getUpdates
-	backoffMin   time.Duration // after a failed getUpdates, doubled up to backoffMax
-	backoffMax   time.Duration
-	retryBase    time.Duration   // between attempts of one Telegram call, doubled up to pauseMax
-	pauseMax     time.Duration   // the same for giving go-stt a recording, which starts at jobPoll
-	floodPause   time.Duration   // the most to wait before asking again, whatever a 429 says
-	tgOutage     time.Duration   // how long Telegram may fail to give a file or to delete a message
-	replyLimit   time.Duration   // how long one reply may take, failures included
-	unsurePauses []time.Duration // after a message that may have arrived; no more attempts than these and one
-	typingEvery  time.Duration   // Telegram shows "typing" for 5 s
-	pollPause    time.Duration   // between getUpdates calls while some work is unfinished
-	jobPoll      time.Duration   // between job status requests; longer after a minute
-	sttOutage    time.Duration   // how long go-stt may be stopping, down or starting
-	confirmLimit time.Duration   // for one confirmation at shutdown
-	grace        time.Duration   // for clean-up messages after the drain time or a failed download
+	longPoll      time.Duration // how long Telegram holds an empty getUpdates
+	backoffMin    time.Duration // after a failed getUpdates, doubled up to backoffMax
+	backoffMax    time.Duration
+	retryBase     time.Duration   // between attempts of one Telegram call, doubled up to pauseMax
+	pauseMax      time.Duration   // the same for giving go-stt a recording, which starts at jobPoll
+	floodPause    time.Duration   // the most to wait before asking again, whatever a 429 says
+	tgOutage      time.Duration   // how long Telegram may fail to give a file or to delete a message
+	replyLimit    time.Duration   // how long one reply may take, failures included
+	unsurePauses  []time.Duration // after a message that may have arrived; no more attempts than these and one
+	typingEvery   time.Duration   // Telegram shows "typing" for 5 s
+	progressEvery time.Duration   // between edits of the status message, at least
+	pollPause     time.Duration   // between getUpdates calls while some work is unfinished
+	jobPoll       time.Duration   // between job status requests; longer after a minute
+	sttOutage     time.Duration   // how long go-stt may be stopping, down or starting
+	confirmLimit  time.Duration   // for one confirmation at shutdown
+	grace         time.Duration   // for clean-up messages after the drain time or a failed download
 }
 
 // pollPause must stay above 0.5 s: for the same offset repeated sooner Telegram
@@ -39,24 +40,23 @@ type timing struct {
 // bot needs at most Config.DrainTimeout + 2×grace (status message, then reply) +
 // confirmLimit.
 var defaultTiming = timing{
-	longPoll:     50 * time.Second,
-	backoffMin:   time.Second,
-	backoffMax:   30 * time.Second,
-	retryBase:    time.Second,
-	pauseMax:     10 * time.Second,
-	floodPause:   time.Minute,
-	tgOutage:     5 * time.Minute,
-	replyLimit:   6 * time.Minute,
-	unsurePauses: []time.Duration{5 * time.Second, 40 * time.Second, 3 * time.Minute},
-	typingEvery:  4 * time.Second,
-	pollPause:    time.Second,
-	jobPoll:      time.Second,
-	sttOutage:    5 * time.Minute,
-	confirmLimit: 5 * time.Second,
-	grace:        2 * time.Second,
+	longPoll:      50 * time.Second,
+	backoffMin:    time.Second,
+	backoffMax:    30 * time.Second,
+	retryBase:     time.Second,
+	pauseMax:      10 * time.Second,
+	floodPause:    time.Minute,
+	tgOutage:      5 * time.Minute,
+	replyLimit:    6 * time.Minute,
+	unsurePauses:  []time.Duration{5 * time.Second, 40 * time.Second, 3 * time.Minute},
+	typingEvery:   4 * time.Second,
+	progressEvery: 15 * time.Second,
+	pollPause:     time.Second,
+	jobPoll:       time.Second,
+	sttOutage:     5 * time.Minute,
+	confirmLimit:  5 * time.Second,
+	grace:         2 * time.Second,
 }
-
-var errJobFailed = errors.New("stt: job failed")
 
 type Bot struct {
 	cfg      Config
@@ -508,6 +508,7 @@ func (b *Bot) transcribe(ctx context.Context, t *task) (r result) {
 func (b *Bot) failure(ctx context.Context, err error, r result) result {
 	r.err = err
 	ce := asCallError(err)
+	var failed *jobFailure
 	switch {
 	case ctx.Err() != nil:
 		r.left, r.outcome = true, "shutdown"
@@ -517,6 +518,14 @@ func (b *Bot) failure(ctx context.Context, err error, r result) result {
 			limit = min(limit, ce.limit)
 		}
 		r.reply, r.outcome = tooBigText(limit), "too_big"
+	case errors.As(err, &failed) && failed.reason == "too_long":
+		limit := failed.limit
+		if limit <= 0 {
+			limit = b.cfg.MaxAudio
+		}
+		r.reply, r.outcome = tooLongText(limit), "too_long"
+	case errors.As(err, &failed) && failed.reason == "unreadable_audio":
+		r.reply, r.outcome = textNoSound, "unreadable"
 	case errors.Is(err, errBusy):
 		r.reply, r.outcome = textBusy, "busy"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -556,7 +565,7 @@ func (b *Bot) recognise(ctx context.Context, t *task) (job sttJob, sent sending,
 	for {
 		var id string
 		if id, err = b.place(ctx, t, req, &sent); err == nil {
-			job, err = b.wait(ctx, id)
+			job, err = b.wait(ctx, t, id)
 		}
 		if errors.Is(err, errJobGone) && !sent.again {
 			sent.again = true
@@ -619,8 +628,8 @@ func (b *Bot) tryPlace(ctx context.Context, t *task, req jobRequest, sent *sendi
 	return id, err
 }
 
-// wait asks for the job until it ends.
-func (b *Bot) wait(ctx context.Context, id string) (sttJob, error) {
+// wait asks for the job until it ends and passes on its progress.
+func (b *Bot) wait(ctx context.Context, t *task, id string) (sttJob, error) {
 	began := time.Now()
 	lastAnswer := began
 	pause := b.timing.jobPoll
@@ -636,18 +645,21 @@ func (b *Bot) wait(ctx context.Context, id string) (sttJob, error) {
 			return sttJob{}, err
 		}
 		lastAnswer = time.Now()
+		if job.Progress != nil {
+			t.progress.Store(job.Progress)
+		}
 		switch job.Status {
 		case "done":
 			return job, nil
 		case "failed":
-			return sttJob{}, errJobFailed
+			return sttJob{}, job.failure()
 		}
 	}
 	return sttJob{}, ctx.Err()
 }
 
 // showStatus puts up the temporary message, in place of the queue message if there is
-// one, and keeps "typing" on. The returned function takes both down. It waits for one
+// one, keeps "typing" on and shows the progress of a long recording. The returned function takes both down. It waits for one
 // attempt only: if Telegram fails, the attempts go on without holding back the reply.
 func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 	typing, stopTyping := context.WithCancel(ctx)
@@ -668,8 +680,20 @@ func (b *Bot) showStatus(ctx context.Context, t *task) (hide func()) {
 		if err != nil {
 			b.log.Warn("status message not sent", "n", t.n, "err", err)
 		}
+		shown, next := textStatus, time.Now().Add(b.timing.progressEvery)
 		for typing.Err() == nil {
 			_ = b.tg.sendTyping(typing, t.m.Chat.ID)
+			if text := progressText(t.progress.Load()); id != 0 && text != shown && time.Now().After(next) {
+				pause := b.timing.progressEvery
+				if err := b.tg.editMessage(typing, t.m.Chat.ID, id, text); err == nil {
+					shown = text
+				} else if ce := asCallError(err); ce != nil && typing.Err() == nil {
+					// Never repeated: the next state is soon there.
+					b.log.Warn("status message not updated", "n", t.n, "err", err)
+					pause = max(pause, ce.retryAfter)
+				}
+				next = time.Now().Add(pause)
+			}
 			sleep(typing, b.timing.typingEvery)
 		}
 		b.deleteTemporary(sendCtx, t, id, tried)

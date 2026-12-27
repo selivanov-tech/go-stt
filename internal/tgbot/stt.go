@@ -50,16 +50,43 @@ func newSTT(base string, token Secret) *sttClient {
 	return &sttClient{base: base, token: token, client: c}
 }
 
+// progress of a long recording. All of it done in a running job means that only the
+// correction is left.
+type progress struct {
+	DoneS  float64 `json:"done_s"`
+	TotalS float64 `json:"total_s"`
+}
+
 type sttJob struct {
-	ID            string  `json:"job_id"`
-	Status        string  `json:"status"`
-	ErrorCode     string  `json:"error_code"`
-	LimitS        float64 `json:"limit_s"`
-	Text          string  `json:"text"`
-	CorrectedText string  `json:"corrected_text"`
+	ID            string    `json:"job_id"`
+	Status        string    `json:"status"`
+	ErrorCode     string    `json:"error_code"`
+	LimitS        float64   `json:"limit_s"`
+	Text          string    `json:"text"`
+	CorrectedText string    `json:"corrected_text"`
+	Progress      *progress `json:"progress"`
 	Correction    struct {
 		Status string `json:"status"`
 	} `json:"correction"`
+}
+
+// jobFailure is a job that go-stt has given up. The error text of go-stt stays out: it
+// can repeat what a worker wrote.
+type jobFailure struct {
+	reason string // one of knownFailures or empty
+	limit  time.Duration
+}
+
+var knownFailures = map[string]bool{"too_long": true, "unreadable_audio": true, "gave_up": true, "engine_error": true}
+
+func (e *jobFailure) Error() string { return strings.TrimSpace("stt: job failed " + e.reason) }
+
+func (j sttJob) failure() *jobFailure {
+	f := &jobFailure{limit: time.Duration(j.LimitS) * time.Second}
+	if knownFailures[j.ErrorCode] {
+		f.reason = j.ErrorCode
+	}
+	return f
 }
 
 // jobRequest is everything about a job except its audio.
