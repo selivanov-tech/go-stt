@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -120,57 +121,64 @@ func (p *process) submitLong() string {
 	return id
 }
 
-// The process is killed under every window and again just after every answer. The text is
-// exact, and no window that was stored is recognized again.
+// The process is killed under every window, or just after every answer: before the window
+// is stored, after that, or when the next one has begun. The text is exact, and no window
+// that was stored is recognized again. One window never meets three kills, because after
+// those the job is given up.
 func TestKillAtEveryWindow(t *testing.T) {
-	st := newStage(t)
-	kill := make(chan string, 1)
-	ww := newWindowedWorker(t, 700, func(piece string, times int) bool {
-		if times == 1 {
-			kill <- piece
-			return true
-		}
-		return false
-	})
-	ww.after = func(piece string, times int) {
-		if times == 2 {
-			kill <- piece
-		}
-	}
-	p := st.startLong(ww)
-	id := p.submitLong()
-	kills := 0
-	ended := make(chan struct{})
-	for done := false; !done; {
-		select {
-		case <-kill:
-			p.kill()
-			kills++
-			p = st.startLong(ww)
-		case <-ended:
-			done = true
-		case <-time.After(20 * time.Millisecond):
-			if _, _, out := p.call(http.MethodGet, "/v1/jobs/"+id, ""); out["status"] == "done" || out["status"] == "failed" {
-				close(ended)
+	for _, when := range []string{"under a window", "after an answer"} {
+		t.Run(when, func(t *testing.T) {
+			st := newStage(t)
+			var life atomic.Int64 // which process is alive
+			kill := make(chan int64, 100)
+			ww := newWindowedWorker(t, 700, func(_ string, times int) bool {
+				if when == "under a window" && times == 1 {
+					kill <- life.Load()
+					return true
+				}
+				return false
+			})
+			ww.after = func(_ string, times int) {
+				if when == "after an answer" && times == 1 {
+					kill <- life.Load()
+				}
 			}
-		}
+			p := st.startLong(ww)
+			id := p.submitLong()
+			kills := 0
+			for ended := false; !ended; {
+				select {
+				case whose := <-kill:
+					if whose != life.Load() {
+						continue // meant for a process that is dead already
+					}
+					p.kill()
+					kills++
+					life.Add(1)
+					p = st.startLong(ww)
+				case <-time.After(20 * time.Millisecond):
+					_, _, out := p.call(http.MethodGet, "/v1/jobs/"+id, "")
+					ended = out["status"] == "done" || out["status"] == "failed"
+				}
+			}
+			out := p.finished(id)
+			if out["status"] != "done" || out["text"] != ww.text() {
+				t.Fatalf("job = %v %v after %d kills, text right: %v", out["status"], out["error"], kills, out["text"] == ww.text())
+			}
+			ww.mu.Lock()
+			defer ww.mu.Unlock()
+			if len(ww.asked) != 8 || kills < 4 {
+				t.Errorf("%d pieces, %d kills: %v", len(ww.asked), kills, ww.asked)
+			}
+			for piece, times := range ww.asked {
+				if times > 3 { // two kills can meet one window
+					t.Errorf("piece %s was asked for %d times", piece, times)
+				}
+			}
+			st.within("the recording is gone", func() bool { return st.files("audio") == 0 })
+			t.Logf("%d kills, calls per piece: %v", kills, ww.asked)
+		})
 	}
-	out := p.finished(id)
-	if out["status"] != "done" || out["text"] != ww.text() {
-		t.Fatalf("job = %v %v after %d kills, text right: %v", out["status"], out["error"], kills, out["text"] == ww.text())
-	}
-	ww.mu.Lock()
-	defer ww.mu.Unlock()
-	if len(ww.asked) != 8 || kills < 2*len(ww.asked)-1 {
-		t.Errorf("%d pieces, %d kills: %v", len(ww.asked), kills, ww.asked)
-	}
-	for piece, times := range ww.asked {
-		if times > 3 {
-			t.Errorf("piece %s was asked for %d times", piece, times)
-		}
-	}
-	st.within("the recording is gone", func() bool { return st.files("audio") == 0 })
-	t.Logf("%d kills, calls per piece: %v", kills, ww.asked)
 }
 
 // The longest recording that is taken, with the default settings.
