@@ -173,6 +173,23 @@ func TestKillAtEveryWindow(t *testing.T) {
 	t.Logf("%d kills, calls per piece: %v", kills, ww.asked)
 }
 
+// The longest recording that is taken, with the default settings.
+func TestLongestRecording(t *testing.T) {
+	st := newStage(t)
+	ww := newWindowedWorker(t, 9000, func(string, int) bool { return false })
+	p := st.startLong(ww)
+	started := time.Now()
+	if out := p.finished(p.submitLong()); out["text"] != ww.text() || out["audio_duration_s"] != 9000.0 {
+		t.Fatalf("job = %v %v, text right: %v", out["status"], out["error"], out["text"] == ww.text())
+	}
+	ww.mu.Lock()
+	defer ww.mu.Unlock()
+	if len(ww.asked) != 83 {
+		t.Errorf("%d calls, want 82 windows and the measurement", len(ww.asked))
+	}
+	t.Logf("%d calls in %v: what the service itself adds to 2.5 hours", len(ww.asked), time.Since(started).Round(100*time.Millisecond))
+}
+
 func TestSigtermWaitsForOneWindow(t *testing.T) {
 	st := newStage(t)
 	atWork, release := make(chan string, 20), make(chan struct{})
@@ -192,7 +209,7 @@ func TestSigtermWaitsForOneWindow(t *testing.T) {
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
 	st.within("new recordings are refused", func() bool {
-		code, _ := p.stream(strings.NewReader("x"), 1, "")
+		code, _ := p.stream(strings.NewReader("x"), 1, "?correct=what") // 400 before the stop, never a job
 		return code == http.StatusServiceUnavailable
 	})
 	close(release)

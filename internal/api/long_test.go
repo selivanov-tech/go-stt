@@ -586,20 +586,22 @@ func TestWindowFailures(t *testing.T) {
 }
 
 func TestRecordingOverTheLimit(t *testing.T) {
-	for length, want := range map[float64]string{9000: "done", 9000.5: "failed"} {
+	cfg := longConfig()
+	cfg.MaxJobSeconds = 1000
+	for length, want := range map[float64]string{1000: "done", 1000.5: "failed"} {
 		f := newWindowWorker(map[string]float64{"long": length})
-		s := startOn(t, longConfig(), openShared(t, t.TempDir()+"/data"), serve(t, f.ServeHTTP), "http://127.0.0.1:1")
+		s := startOn(t, cfg, openShared(t, t.TempDir()+"/data"), serve(t, f.ServeHTTP), "http://127.0.0.1:1")
 		out := waitJob(t, s.URL, submitLong(t, s.URL, "long"))
 		if out["status"] != want {
 			t.Fatalf("%v s = %v %v, want %s", length, out["status"], out["error"], want)
 		}
 		if want == "done" {
-			if out["text"] != spokenText(length) || len(f.calls) != 83 {
+			if out["text"] != spokenText(length) || len(f.calls) != 10 {
 				t.Errorf("%d calls, text right: %v", len(f.calls), out["text"] == spokenText(length))
 			}
 			continue
 		}
-		if out["error_code"] != "too_long" || out["limit_s"] != 9000.0 || len(f.calls) != 2 {
+		if out["error_code"] != "too_long" || out["limit_s"] != 1000.0 || len(f.calls) != 2 {
 			t.Errorf("job = %v after %d calls, want too_long after a window and the measurement", out, len(f.calls))
 		}
 	}
