@@ -19,6 +19,8 @@ const (
 	kindConnection errKind = "connection"
 	kindHTTP       errKind = "http"
 	kindDecode     errKind = "decode"
+	kindFile       errKind = "cannot read the file"
+	kindPath       errKind = "path outside the files of this bot"
 	kindAddress    errKind = "public address refused"
 )
 
@@ -44,7 +46,7 @@ func (e *callError) Error() string {
 
 func (e *callError) retryable() bool {
 	switch e.kind {
-	case kindTimeout, kindConnection, kindDecode:
+	case kindTimeout, kindConnection, kindDecode, kindFile:
 		return true
 	case kindHTTP:
 		return e.code == http.StatusTooManyRequests || e.code >= 500

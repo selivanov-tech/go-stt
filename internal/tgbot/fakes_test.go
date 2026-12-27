@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +50,7 @@ type fakeTelegram struct {
 	calls   []apiCall
 	nextID  int
 	file    []byte
+	local   string         // files directory of a local server; empty for the cloud
 	shown   []shownMessage // what the users see from the bot now
 	// Like Telegram: updates below the highest offset are gone, the rest comes again.
 	confirmed  int
@@ -152,12 +156,52 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ok(true)
 	case "getFile":
-		ok(map[string]any{"file_id": "f", "file_path": "voice/secret_path.oga", "file_size": len(f.file)})
+		name, content := "voice/secret_path.oga", f.file
+		if f.local != "" {
+			name = f.store(name, content)
+		}
+		ok(map[string]any{"file_id": "f", "file_path": name, "file_size": len(content)})
 	case "download":
+		if f.local != "" { // a local server has no such path
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		_, _ = w.Write(f.file)
 	default:
 		ok(true)
 	}
+}
+
+// store puts a file where a local server keeps it and returns its path.
+func (f *fakeTelegram) store(name string, content []byte) string {
+	path := filepath.Join(f.local, testToken, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(path, content, 0o640); err != nil {
+		panic(err)
+	}
+	return path
+}
+
+// useLocalServer turns the fake into a local Bot API server and tells the bot.
+func (r *rig) useLocalServer() {
+	r.tg.local = r.t.TempDir()
+	r.bot.cfg.LocalAPIURL, r.bot.cfg.LocalAPIDir = r.tg.URL, r.tg.local
+	r.bot.tg.client, r.bot.tg.files = newLocalHTTPClient(), r.tg.local
+}
+
+// filesLeft returns the files on the disk of the local server.
+func (f *fakeTelegram) filesLeft() []string {
+	var out []string
+	_ = filepath.WalkDir(f.local, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			name, _ := filepath.Rel(filepath.Join(f.local, testToken), path)
+			out = append(out, name)
+		}
+		return nil
+	})
+	return out
 }
 
 func (f *fakeTelegram) setHook(h func(http.ResponseWriter, *http.Request, string, int) bool) {

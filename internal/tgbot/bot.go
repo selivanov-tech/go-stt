@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -92,7 +93,7 @@ func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 	}
 	tg := newTelegram(apiBase, cfg.Token)
 	if cfg.LocalAPIURL != "" {
-		tg.client = newLocalHTTPClient()
+		tg.client, tg.files = newLocalHTTPClient(), cfg.LocalAPIDir
 	}
 	return &Bot{
 		cfg:      cfg,
@@ -123,7 +124,14 @@ func (b *Bot) Run(ctx context.Context) error {
 		b.spawn(t, func() { b.handle(work, t) })
 	})
 
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	defer stopSweep()
+	if b.tg.files != "" {
+		b.tasks.Go(func() { b.sweep(sweepCtx) })
+	}
+
 	err := b.poll(ctx, work)
+	stopSweep() // ctx is still alive when Telegram has rejected the token
 	b.stopping.Store(true)
 	_, unfinished := b.window.count()
 	b.log.Info("bot stopping", "unfinished", unfinished)
@@ -142,6 +150,20 @@ func (b *Bot) Run(ctx context.Context) error {
 	_, unfinished = b.window.count()
 	b.log.Info("bot stopped", "left_for_next_start", unfinished)
 	return err
+}
+
+// sweep clears away files that a crash left on the disk of the local Bot API server, at
+// the start and then every hour.
+func (b *Bot) sweep(ctx context.Context) {
+	for {
+		removed, failed := b.tg.sweep(b.now())
+		if removed+failed > 0 {
+			b.log.Warn("files left on the disk of the Bot API server", "removed", removed, "not_removed", failed)
+		}
+		if !sleep(ctx, leftoverAge) {
+			return
+		}
+	}
 }
 
 // poll receives updates until ctx is cancelled. It never waits for the work itself.
@@ -510,20 +532,14 @@ func knownCorrection(status string) string {
 func (b *Bot) fetch(ctx context.Context, rec *media) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.timing.tgOutage)
 	defer cancel()
-	var file remoteFile
-	err := b.retry(ctx, func() (err error) {
-		file, err = b.tg.getFile(ctx, rec.FileID)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	if file.Size > b.cfg.MaxFile {
-		return nil, &callError{op: "telegram getFile", kind: kindHTTP, code: http.StatusRequestEntityTooLarge, tooBig: true}
-	}
 	var audio []byte
-	err = b.retry(ctx, func() (err error) {
-		audio, err = b.tg.download(ctx, file.Path, b.cfg.MaxFile)
+	err := b.retry(ctx, func() error {
+		s, err := b.tg.open(ctx, rec.FileID, b.cfg.MaxFile)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = s.Close() }()
+		audio, err = io.ReadAll(s)
 		return err
 	})
 	return audio, err

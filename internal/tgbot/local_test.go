@@ -2,8 +2,13 @@ package tgbot
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,4 +59,119 @@ func TestLocalClientIgnoresTheProxy(t *testing.T) {
 	if newLocalHTTPClient().Transport.(*http.Transport).Proxy != nil {
 		t.Fatal("requests to the local server may go through a proxy")
 	}
+}
+
+func TestLocalFileIsOpenedOnlyInTheDirectoryOfTheBot(t *testing.T) {
+	base := t.TempDir()
+	files := filepath.Join(base, "files")
+	write := func(name string) string {
+		path := filepath.Join(base, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("content"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	alt := strings.ReplaceAll(testToken, ":", "~")
+	outside := write("outside.oga")
+	link := filepath.Join(files, testToken, "voice", "link.oga")
+	good := write("files/" + testToken + "/voice/a.oga")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]errKind{
+		good:                               "",
+		write("files/" + alt + "/music/b"): "",
+		outside:                            kindPath,
+		write("files/other-bot/voice/c"):   kindPath,
+		files + "/" + testToken + "/../../outside.oga": kindPath,
+		"voice/a.oga":                        kindPath,
+		files + "/" + testToken:              kindPath,
+		link:                                 kindFile,
+		filepath.Dir(good):                   kindFile,
+		files + "/" + testToken + "/missing": kindFile,
+	} {
+		tg := newTelegram("http://127.0.0.1", NewSecret(testToken))
+		tg.files = files
+		s, err := tg.openLocal(path, testMaxFile)
+		if want == "" {
+			if err != nil || s.size != 7 {
+				t.Errorf("%s: err = %v", path, err)
+				continue
+			}
+			for range 2 { // the second time it is already gone
+				if !s.remove() {
+					t.Errorf("%s was not removed", path)
+				}
+			}
+			if data, err := io.ReadAll(s); err != nil || string(data) != "content" {
+				t.Errorf("an open file must stay readable: %q, %v", data, err)
+			}
+			_ = s.Close()
+			continue
+		}
+		if ce := asCallError(err); ce == nil || ce.kind != want || strings.Contains(err.Error(), testToken) {
+			t.Errorf("%s: err = %v, want %q", path, err, want)
+		}
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatal("a file outside the directory was touched")
+	}
+}
+
+func TestLocalFileThatIsGoneIsAskedForOnceMore(t *testing.T) {
+	r := newRig(t, nil)
+	r.useLocalServer()
+	r.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "getFile" || n > 1 {
+			return false
+		}
+		gone := filepath.Join(r.tg.local, testToken, "voice/gone.oga")
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"file_path":%q}}`, gone)
+		return true
+	})
+	s, err := r.bot.tg.open(t.Context(), "f", testMaxFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if n := len(r.tg.made("getFile")); n != 2 || s.size != int64(len(audioRaw)) {
+		t.Fatalf("%d calls of getFile, size %d", n, s.size)
+	}
+}
+
+func TestLocalFileOverTheLimitIsRefusedAndRemoved(t *testing.T) {
+	r := newRig(t, nil)
+	r.useLocalServer()
+	_, err := r.bot.tg.open(t.Context(), "f", 5)
+	if ce := asCallError(err); ce == nil || !ce.tooBig {
+		t.Fatalf("err = %v", err)
+	}
+	if left := r.tg.filesLeft(); len(left) != 0 {
+		t.Fatalf("files left: %v", left)
+	}
+}
+
+func TestSweepRemovesOnlyOldMediaOfThisBot(t *testing.T) {
+	r := newRig(t, nil)
+	r.useLocalServer()
+	old := time.Now().Add(-2 * leftoverAge)
+	for _, name := range []string{"voice/old", "documents/old.txt", "temp/old", "td.binlog", "voice/../../other/voice/old"} {
+		path := r.tg.store(name, nil)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.tg.store("voice/new", nil)
+	r.start()
+	r.waitFor("the sweep", func() bool { return strings.Contains(r.log.String(), "removed=3 not_removed=0") })
+	got := r.tg.filesLeft()
+	slices.Sort(got)
+	if want := []string{"../other/voice/old", "td.binlog", "voice/new"}; !slices.Equal(got, want) {
+		t.Fatalf("files left: %v, want %v", got, want)
+	}
+	_ = r.stop()
+	r.noLeaks()
 }

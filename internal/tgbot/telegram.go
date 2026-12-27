@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -19,15 +18,18 @@ const (
 	// cloudMaxMB is what api.telegram.org lets a bot download.
 	cloudMaxMB = 20
 
-	maxAPIResponse  = 16 << 20
-	callTimeout     = 10 * time.Second
-	downloadTimeout = 3 * time.Minute
+	maxAPIResponse = 16 << 20
+	callTimeout    = 10 * time.Second
+	// localFileTimeout is for getFile of a local server, which downloads the file first.
+	localFileTimeout = 15 * time.Minute
 )
 
 type telegram struct {
 	base   string
 	token  Secret
 	client *http.Client
+
+	files string // directory of a local server, empty for api.telegram.org
 
 	sendTimeout time.Duration // for one sendMessage; tests shorten it
 }
@@ -218,39 +220,10 @@ type remoteFile struct {
 
 func (t *telegram) getFile(ctx context.Context, fileID string) (remoteFile, error) {
 	var f remoteFile
-	err := t.call(ctx, callTimeout, "getFile", map[string]any{"file_id": fileID}, &f)
+	timeout := callTimeout
+	if t.files != "" {
+		timeout = localFileTimeout
+	}
+	err := t.call(ctx, timeout, "getFile", map[string]any{"file_id": fileID}, &f)
 	return f, err
-}
-
-// download reads a file into memory and stops once it is longer than limit.
-func (t *telegram) download(ctx context.Context, path string, limit int64) ([]byte, error) {
-	const op = "telegram download"
-	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
-	defer cancel()
-
-	endpoint := t.base + "/file/bot" + t.token.reveal() + "/" + (&url.URL{Path: path}).EscapedPath()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, transportError(op, err)
-	}
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, transportError(op, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &callError{op: op, kind: kindHTTP, code: resp.StatusCode}
-	}
-
-	var buf bytes.Buffer
-	if n := resp.ContentLength; n > 0 && n <= limit {
-		buf.Grow(int(n) + bytes.MinRead)
-	}
-	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, limit+1)); err != nil {
-		return nil, transportError(op, err)
-	}
-	if int64(buf.Len()) > limit {
-		return nil, &callError{op: op, kind: kindHTTP, code: http.StatusRequestEntityTooLarge, tooBig: true}
-	}
-	return buf.Bytes(), nil
 }
