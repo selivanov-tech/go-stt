@@ -228,6 +228,24 @@ func TestRecordingStaysOnTheDiskOnlyForTheNextStart(t *testing.T) {
 	next.noLeaks()
 }
 
+func TestUploadCutOffByTheStopKeepsTheFile(t *testing.T) {
+	r := newRig(t, nil)
+	r.useLocalServer()
+	end := make(chan struct{})
+	r.stt.submit = func(http.ResponseWriter, int) bool { <-end; return true }
+	r.tg.push(friend, voice())
+	r.start()
+	r.waitJobs(1)
+	err := r.stop()
+	close(end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left := r.tg.filesLeft(); len(left) != 1 || r.tg.unconfirmed() != 1 {
+		t.Fatalf("files left: %v, unconfirmed updates: %d; want one of each", left, r.tg.unconfirmed())
+	}
+}
+
 func TestKeyOfARecording(t *testing.T) {
 	key := func(token string, chat, id int64, unique, language string) string {
 		m := &message{ID: id}

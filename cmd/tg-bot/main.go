@@ -1,7 +1,9 @@
 // Command tg-bot answers Telegram voice notes with their text, using go-stt.
 //
 // "tg-bot logout-cloud" takes the bot off api.telegram.org, once, before a local Bot
-// API server is used. It ends with 0 only when Telegram has confirmed it.
+// API server is used. Exit codes: 0 the bot is out, now or since an earlier call; 3 a
+// temporary failure, call it again; 1 a refusal that a repeat does not cure, such as a
+// wrong token.
 package main
 
 import (
@@ -15,6 +17,8 @@ import (
 
 	"github.com/selivanov-tech/go-stt/internal/tgbot"
 )
+
+const exitTryAgain = 3
 
 func main() {
 	// net/http writes a few warnings of its own to the standard logger, and they may
@@ -33,7 +37,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	case len(args) == 0:
 	case len(args) == 1 && args[0] == "logout-cloud":
 		if err := logOutCloud(ctx, getenv); err != nil {
-			logger.Error("not logged out of api.telegram.org", "err", err)
+			if tgbot.IsTemporary(err) {
+				logger.Warn("not logged out of api.telegram.org, try again", "err", err)
+				return exitTryAgain
+			}
+			logger.Error("not logged out of api.telegram.org: check the token; within 10 minutes of an earlier logout, wait and try again", "err", err)
 			return 1
 		}
 		logger.Info("logged out of api.telegram.org")

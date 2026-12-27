@@ -6,6 +6,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/selivanov-tech/go-stt/internal/tgbot"
 )
 
 func TestRunStopsOnBadConfig(t *testing.T) {
@@ -26,6 +29,17 @@ func TestRunStopsOnBadConfig(t *testing.T) {
 	}
 }
 
+// errTemporary is a real error of the package: a call that was cut off by its deadline.
+func errTemporary(t *testing.T) error {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0)) // nothing is sent
+	defer cancel()
+	err := tgbot.LogOutCloud(ctx, func(key string) string { return map[string]string{"TGBOT_TOKEN": "1:TEST"}[key] })
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	return err
+}
+
 func TestCommandLine(t *testing.T) {
 	for name, c := range map[string]struct {
 		args []string
@@ -35,6 +49,7 @@ func TestCommandLine(t *testing.T) {
 	}{
 		"logged out":     {[]string{"logout-cloud"}, nil, 0, "logged out"},
 		"not logged out": {[]string{"logout-cloud"}, errors.New("telegram logOut: http 400"), 1, "http 400"},
+		"not now":        {[]string{"logout-cloud"}, errTemporary(t), 3, "try again"},
 		"unknown":        {[]string{"CANARY"}, nil, 2, "unknown arguments"},
 		"too many":       {[]string{"logout-cloud", "CANARY"}, nil, 2, "unknown arguments"},
 	} {

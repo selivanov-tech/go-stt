@@ -36,6 +36,7 @@ type callError struct {
 	retryAfter time.Duration // what a 429 or 503 asked for
 	tooBig     bool          // the file was refused for its size
 	limit      int64         // the largest size go-stt takes, 0 when it did not say
+	loggedOut  bool          // the bot is not on this Bot API server any more
 	connected  bool          // there was a connection, so the request may have arrived
 	unsure     bool          // the message may be in the chat: a repeat can be a copy
 }

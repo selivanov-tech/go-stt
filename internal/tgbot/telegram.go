@@ -151,6 +151,7 @@ func (t *telegram) post(ctx context.Context, timeout time.Duration, method, cont
 			code:       resp.StatusCode,
 			retryAfter: time.Duration(envelope.Parameters.RetryAfter) * time.Second,
 			tooBig:     strings.Contains(envelope.Description, "file is too big"),
+			loggedOut:  resp.StatusCode == http.StatusBadRequest && envelope.Description == "Logged out",
 		}
 	}
 	if decodeErr != nil || !envelope.OK {
