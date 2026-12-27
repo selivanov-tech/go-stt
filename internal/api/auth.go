@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/limit"
@@ -36,14 +37,15 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 
 func refuseUnauthorized(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", "Bearer")
-	refuseEarly(w, r, http.StatusUnauthorized, "a valid bearer token is required")
+	refuseEarly(w, r, http.StatusUnauthorized, map[string]any{"error": "a valid bearer token is required"})
 }
 
 // refuseEarly answers before it reads the body. Then it throws the body away for a
 // short time: a client still sending audio could otherwise see a broken connection
-// instead of the answer.
-func refuseEarly(w http.ResponseWriter, r *http.Request, code int, msg string) {
-	answer, _ := json.Marshal(map[string]string{"error": msg}) // strings always marshal
+// instead of the answer. A client that asked first (Expect: 100-continue) sends nothing
+// after such an answer, and waiting for its body would only hold the connection.
+func refuseEarly(w http.ResponseWriter, r *http.Request, code int, body map[string]any) {
+	answer, _ := json.Marshal(body) // strings and numbers always marshal
 	answer = append(answer, '\n')
 
 	rc := http.NewResponseController(w)
@@ -57,7 +59,13 @@ func refuseEarly(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	w.WriteHeader(code)
 	_, _ = w.Write(answer)
 	_ = rc.Flush()
-	_, _ = io.CopyN(io.Discard, r.Body, maxRequestBytes)
+	if !expectsContinue(r) {
+		_, _ = io.CopyN(io.Discard, r.Body, max(maxRequestBytes, r.ContentLength))
+	}
+}
+
+func expectsContinue(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Expect"), "100-continue")
 }
 
 // consumerOf is the name behind the token of a request, empty without authentication.

@@ -3,9 +3,12 @@ package store
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/selivanov-tech/go-stt/internal/engine"
@@ -100,15 +103,25 @@ func TestJobsAreListedByState(t *testing.T) {
 	})
 }
 
+func read(b *Backend, key string) (string, error) {
+	r, err := b.Audio.Open(context.Background(), key)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = r.Close() }()
+	data, err := io.ReadAll(r)
+	return string(data), err
+}
+
 func TestAudioPort(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b *Backend) {
 		ctx := t.Context()
 		for _, key := range []string{"a", "b"} {
-			if err := b.Audio.Put(ctx, key, "sound "+key); err != nil {
+			if err := b.Audio.Put(ctx, key, strings.NewReader("sound "+key), 7); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if data, err := b.Audio.Get(ctx, "a"); err != nil || data != "sound a" {
+		if data, err := read(b, "a"); err != nil || data != "sound a" {
 			t.Fatalf("Get = %q, %v", data, err)
 		}
 		for range 2 {
@@ -116,7 +129,7 @@ func TestAudioPort(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := b.Audio.Get(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		if _, err := read(b, "a"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("Get after Delete = %v, want ErrNotFound", err)
 		}
 		if keys, err := b.Audio.Keys(ctx); err != nil || !slices.Equal(keys, []string{"b"}) {
@@ -151,6 +164,27 @@ func TestUnfinishedJobsAreNeverEvicted(t *testing.T) {
 					t.Errorf("%s: %v, want it kept: %v", id, err, want)
 				}
 			}
+		})
+	}
+}
+
+// A recording is there as a whole or not at all, whatever its source does.
+func TestAudioIsStoredWholeOrNotAtAll(t *testing.T) {
+	broken := errors.New("the client is gone")
+	for name, data := range map[string]io.Reader{
+		"shorter than announced": strings.NewReader("soun"),
+		"longer than announced":  strings.NewReader("sound and more"),
+		"broken in the middle":   io.MultiReader(strings.NewReader("so"), iotest.ErrReader(broken)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachBackend(t, func(t *testing.T, b *Backend) {
+				if err := b.Audio.Put(t.Context(), "a", data, 5); err == nil {
+					t.Fatal("Put = nil, want an error")
+				}
+				if _, err := read(b, "a"); !errors.Is(err, ErrNotFound) {
+					t.Errorf("Open = %v, want ErrNotFound", err)
+				}
+			})
 		})
 	}
 }

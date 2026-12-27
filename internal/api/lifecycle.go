@@ -27,12 +27,14 @@ func (s *Server) Recover(ctx context.Context) error {
 	var ids []string
 	needed := make(map[string]bool)
 	for _, j := range unfinished {
-		if j.Attempts >= maxAttempts {
-			s.finish(ctx, &j, nil, fmt.Sprintf("gave up after %d attempts: the service ended during the last one", j.Attempts))
+		recognized := j.Windows != nil && j.Windows.Complete // only its correction is left
+		if j.Attempts >= maxAttempts && !recognized {
+			s.fail(ctx, &j, codeGaveUp, fmt.Sprintf("gave up after %d attempts: the service ended during the last one", j.Attempts))
 			continue
 		}
 		if j.Status == job.StatusRunning {
 			j.Status = job.StatusQueued
+			j.Suspect = j.Suspect || j.Attempts > 0 // it was at work when the service ended
 			if err := s.jobs.Put(ctx, j); err != nil {
 				return err
 			}

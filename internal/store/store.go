@@ -8,13 +8,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
+	"github.com/selivanov-tech/go-stt/internal/engine"
 	"github.com/selivanov-tech/go-stt/internal/job"
 )
 
-// ErrNotFound is returned by Get.
+// ErrNotFound is returned by Get and Open.
 var ErrNotFound = errors.New("not found")
+
+// ErrNoLink is returned by Link when the worker cannot reach the store by itself.
+var ErrNoLink = errors.New("the worker cannot read this store")
 
 // maxJobs bounds the records of an adapter; the oldest finished ones go first.
 const maxJobs = 10000
@@ -32,11 +37,15 @@ type Jobs interface {
 	DeleteFinished(ctx context.Context, before time.Time) ([]string, error)
 }
 
-// Audio keeps recordings under keys. The data is opaque; it is a string because it is
-// immutable and arrives as one, so no adapter has to copy it.
+// Audio keeps recordings under keys. The data is opaque.
 type Audio interface {
-	Put(ctx context.Context, key, data string) error
-	Get(ctx context.Context, key string) (string, error)
+	// Put stores exactly size bytes of data, or nothing. The size is known before the
+	// first byte, as an upload to S3 needs it.
+	Put(ctx context.Context, key string, data io.Reader, size int64) error
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+	// Link says where the worker reads the recording itself: a path or a URL. Without
+	// such a place it returns ErrNoLink, and the recording goes inside the request.
+	Link(ctx context.Context, key string) (engine.AudioRef, error)
 	// Delete removes a recording; a missing one is not an error.
 	Delete(ctx context.Context, key string) error
 	Keys(ctx context.Context) ([]string, error)

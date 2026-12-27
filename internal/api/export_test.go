@@ -19,3 +19,10 @@ func SetUnauthorizedDrainTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { unauthorizedDrainTimeout = old })
 	unauthorizedDrainTimeout = d
 }
+
+// SetUploadIdleTimeout is SetTimeouts for a recording sent as a stream.
+func SetUploadIdleTimeout(t *testing.T, d time.Duration) {
+	old := uploadIdleTimeout
+	t.Cleanup(func() { uploadIdleTimeout = old })
+	uploadIdleTimeout = d
+}

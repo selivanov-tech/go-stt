@@ -87,6 +87,8 @@ func main() {
 			"correction", cfg.CorrectAPIKey != "",
 			"consumers", cfg.Tokens.Len(),
 			"durable_jobs", cfg.Durable(),
+			"windows", cfg.WorkerAudioDir != "",
+			"max_upload_mb", cfg.MaxUploadMB,
 		)
 		if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("listen failed", "err", err)
@@ -112,7 +114,7 @@ func main() {
 
 func openStore(cfg config.Config) (*store.Backend, error) {
 	if cfg.Durable() {
-		return store.OpenDir(cfg.DataDir)
+		return store.OpenDir(cfg.DataDir, store.WithWorkerPath(cfg.WorkerAudioDir))
 	}
 	return store.Build(cfg.Store)
 }
