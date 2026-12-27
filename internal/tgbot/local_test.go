@@ -134,7 +134,11 @@ func TestLocalFileThatIsGoneIsAskedForOnceMore(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"file_path":%q}}`, gone)
 		return true
 	})
-	s, err := r.bot.tg.open(t.Context(), "f", testMaxFile)
+	var s *sound
+	err := r.bot.retry(t.Context(), func() (err error) { // only for a connection that fails
+		s, err = r.bot.tg.open(t.Context(), "f", testMaxFile)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +151,10 @@ func TestLocalFileThatIsGoneIsAskedForOnceMore(t *testing.T) {
 func TestLocalFileOverTheLimitIsRefusedAndRemoved(t *testing.T) {
 	r := newRig(t, nil)
 	r.useLocalServer()
-	_, err := r.bot.tg.open(t.Context(), "f", 5)
+	err := r.bot.retry(t.Context(), func() error {
+		_, err := r.bot.tg.open(t.Context(), "f", 5)
+		return err
+	})
 	if ce := asCallError(err); ce == nil || !ce.tooBig {
 		t.Fatalf("err = %v", err)
 	}
