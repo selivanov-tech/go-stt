@@ -23,6 +23,7 @@ import (
 type speech struct {
 	*httptest.Server
 	lengthS float64
+	noteS   float64                                   // the length of a file under 1 KB, when set
 	hold    func(piece string, times int) (wait bool) // true: no answer until the service ends
 	refuse  func(piece string) (code int)             // 0: no refusal
 
@@ -70,16 +71,20 @@ func (s *speech) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = f.Close() }()
+	length := s.lengthS
+	if info, err := f.Stat(); s.noteS > 0 && err == nil && info.Size() < 1<<10 {
+		length = s.noteS
+	}
 	if piece == "length" {
 		h := sha256.New()
 		_, _ = io.Copy(h, f)
 		s.mu.Lock()
 		h.Sum(s.sum[:0])
 		s.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"duration_s": s.lengthS, "seek": true})
+		_ = json.NewEncoder(w).Encode(map[string]any{"duration_s": length, "seek": true})
 		return
 	}
-	end := min(req.Offset+req.Duration, s.lengthS)
+	end := min(req.Offset+req.Duration, length)
 	words := []map[string]any{}
 	for n := 0; float64(n)/2+0.4 <= end; n++ {
 		if at := float64(n) / 2; at >= req.Offset {
@@ -87,12 +92,14 @@ func (s *speech) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"text": "", "engine": "fake", "offset_s": req.Offset, "duration_s": req.Duration,
-		"words": words, "audio_duration_s": end - req.Offset, "end_of_audio": end >= s.lengthS})
+		"words": words, "audio_duration_s": end - req.Offset, "end_of_audio": end >= length})
 }
 
-func (s *speech) text() string {
+func (s *speech) text() string { return spoken(s.lengthS) }
+
+func spoken(lengthS float64) string {
 	var words []string
-	for n := 0; float64(n)/2+0.4 <= s.lengthS; n++ {
+	for n := 0; float64(n)/2+0.4 <= lengthS; n++ {
 		words = append(words, fmt.Sprintf("secretword%d", n))
 	}
 	return strings.Join(words, " ")
@@ -302,6 +309,62 @@ func TestLongRecordingOverRestartsOfBothSides(t *testing.T) {
 		if !errors.Is(err, errJobGone) {
 			t.Errorf("%s: %v, want %v", name, err, errJobGone)
 		}
+	}
+	_ = next.stop()
+	st.checkLogs(st.rig, next)
+}
+
+// A note passes a recording of 11 minutes that hangs in its third window. Then the bot
+// stops, the service is killed, and both start again: each has one job and one answer.
+func TestNotePassesALongRecordingInTheRealService(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and starts the service")
+	}
+	worker := newSpeech(t, 700)
+	worker.noteS = 30
+	worker.hold = func(piece string, times int) bool { return piece == "220" && times == 1 }
+	st := newLongStage(t, buildService(t), worker.URL) // two slots, one of them for long windows
+	st.bot.cfg.StateDir = t.TempDir()
+	st.bot.answered = newAnswered(st.bot.cfg.StateDir, st.bot.cfg.Token, st.bot.log)
+	video := st.tg.store("documents/secret_path.mp4", make([]byte, 6<<20))
+	st.tg.setHook(func(w http.ResponseWriter, _ *http.Request, method string, n int) bool {
+		if method != "getFile" || n > 1 { // the note is a file of the fake itself
+			return false
+		}
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"file_path":%q,"file_size":%d}}`, video, 6<<20)
+		return true
+	})
+	long := st.tg.push(friend, meeting(6<<20)) // no duration: its size says long
+	st.start()
+	st.waitFor("the long recording hanging", func() bool { return worker.times("220") == 1 })
+
+	note := st.tg.push(friend, voice())
+	st.waitFor("the answer to the note", func() bool { return len(st.answersTo(note)) == 1 })
+	want := spoken(30) + "\n\n" + textUncorrected
+	if got := st.answersTo(note)[0]; got != want || len(st.answersTo(long)) != 0 {
+		t.Fatalf("the note got %d characters, want %d, and the long recording nothing yet", len(got), len(want))
+	}
+	if err := st.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if n := st.tg.unconfirmed(); n != 2 {
+		t.Fatalf("%d unconfirmed updates, want both", n)
+	}
+	st.service.end(syscall.SIGKILL)
+	next := st.restarted()
+	next.bot.stt.client.Transport = st.route
+	st.startService()
+	next.start()
+	next.settled()
+	if a, b := len(next.answersTo(note)), len(next.answersTo(long)); a != 1 || b != 1 {
+		t.Fatalf("%d answers to the note and %d to the long recording, want one each", a, b)
+	}
+	text, _ := strings.CutSuffix(next.answersTo(long)[0], "\n\n"+textPartly)
+	if strings.ToLower(text) != worker.text() {
+		t.Fatal("the long recording has another text")
+	}
+	if n := st.route.submitted("202"); n != 2 || len(st.route.submits) != 1 {
+		t.Fatalf("submits = %v, want each recording sent once", st.route.submits)
 	}
 	_ = next.stop()
 	st.checkLogs(st.rig, next)
