@@ -253,6 +253,11 @@ func TestKeyOfARecording(t *testing.T) {
 	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(base) || base != key(testToken, friend, 101, "u", "ru") {
 		t.Fatalf("key = %q, want the same 64 digits every time", base)
 	}
+	// A released bot has given this key to go-stt. Another one would send and recognize the
+	// recording again after an upgrade or a way back.
+	if want := "e664726041d097dbbc8b512577286b8a886a1e69a0427a4e5292dba13cb3b6af"; base != want {
+		t.Fatalf("key = %s, want %s as in the releases before", base, want)
+	}
 	for name, other := range map[string]string{
 		"token": key("2:other", friend, 101, "u", "ru"), "chat": key(testToken, friend2, 101, "u", "ru"),
 		"message": key(testToken, friend, 102, "u", "ru"), "file": key(testToken, friend, 101, "v", "ru"),
