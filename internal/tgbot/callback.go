@@ -65,7 +65,7 @@ func (p *presses) end(id buttonID, now time.Time, sent bool) {
 // takePress starts the answer to a button. Like take, it does not wait for anything.
 func (b *Bot) takePress(work context.Context, q *callbackQuery, s *seen) {
 	b.lastTask++
-	t := &task{n: b.lastTask, update: s, m: q.Message, received: time.Now()}
+	t := &task{n: b.lastTask, update: s, m: q.Message, key: b.answered.pressKey(q), received: time.Now()}
 	m := q.Message
 	// In a private chat the chat and the person have the same id.
 	if m == nil || m.Chat.Type != "private" || !b.allowed[m.Chat.ID] || q.From.ID != m.Chat.ID {
@@ -110,6 +110,7 @@ func (b *Bot) sendAsMessage(ctx context.Context, t *task, q *callbackQuery) (sen
 	if m.Date == 0 || m.Document == nil {
 		// Telegram does not show the bot this message any more.
 		if b.answerPress(ctx, t, q, textOldFile) {
+			b.recordAnswer(t, nil)
 			b.log.Info("button handled", "n", t.n, "outcome", "too_old")
 			b.window.finish(t.update)
 			return true
@@ -128,6 +129,7 @@ func (b *Bot) sendAsMessage(ctx context.Context, t *task, q *callbackQuery) (sen
 		}
 	}
 	sendErr := b.send(ctx, b.timing.replyLimit, m.Chat.ID, m.ID, text)
+	b.recordAnswer(t, sendErr)
 	attrs := []any{"n", t.n, "outcome", outcome, "reply_sent", sendErr == nil, "ms", time.Since(t.received).Milliseconds()}
 	if err != nil {
 		attrs = append(attrs, "err", err)

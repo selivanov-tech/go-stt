@@ -66,6 +66,7 @@ type Bot struct {
 	allowed  map[int64]bool
 	refusals *refusals
 	presses  *presses
+	answered *answered
 	now      func() time.Time
 	timing   timing
 
@@ -106,6 +107,7 @@ func newBot(cfg Config, log *slog.Logger, apiBase string) *Bot {
 		allowed:  allowed,
 		refusals: newRefusals(),
 		presses:  newPresses(),
+		answered: newAnswered(cfg.StateDir, cfg.Token, log),
 		now:      time.Now,
 		timing:   defaultTiming,
 	}
@@ -118,7 +120,11 @@ func (b *Bot) Run(ctx context.Context) error {
 	if len(b.allowed) == 0 {
 		b.log.Warn("TGBOT_ALLOWED_CHATS is empty: every chat will be refused")
 	}
+	if b.cfg.Workers == 1 {
+		b.log.Warn("TGBOT_WORKERS is 1: short recordings wait for long ones")
+	}
 	b.log.Info("bot started", "allowed_chats", len(b.allowed), "workers", b.cfg.Workers)
+	b.answered.load(b.now())
 
 	// Work outlives ctx: it gets the drain time first and is cancelled after that.
 	work, stopWork := context.WithCancel(context.WithoutCancel(ctx))
@@ -215,16 +221,23 @@ func (b *Bot) poll(ctx, work context.Context) error {
 			b.log.Info("updates pending at start", "count", len(updates))
 			first = false
 		}
-		fresh := 0
+		fresh, answered := 0, 0
 		for _, u := range updates {
 			if s := b.window.add(u.ID); s != nil {
 				fresh++
-				if u.Press != nil {
+				switch {
+				case b.answered.has(b.answered.keyOf(u)):
+					answered++
+					b.window.finish(s)
+				case u.Press != nil:
 					b.takePress(work, u.Press, s)
-				} else {
+				default:
 					b.take(work, u.Message, s, catchingUp)
 				}
 			}
+		}
+		if answered > 0 {
+			b.log.Info("updates answered before the restart", "count", answered)
 		}
 		catchingUp = catchingUp && fresh > 0
 
@@ -305,7 +318,7 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 		return
 	}
 	b.lastTask++
-	t := &task{n: b.lastTask, update: s, m: m, received: time.Now(), notice: make(chan int64, 1)}
+	t := &task{n: b.lastTask, update: s, m: m, key: b.answered.messageKey(m), received: time.Now(), notice: make(chan int64, 1)}
 	if !b.allowed[m.Chat.ID] {
 		now := b.now()
 		if !b.refusals.begin(m.Chat.ID, now) {
@@ -326,6 +339,7 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 	case b.tooLong(t.rec):
 		r = result{reply: tooLongText(b.cfg.MaxAudio), outcome: "too_long"}
 	default:
+		t.lane = laneOf(t.rec)
 		switch b.queue.add(t, unlimited) {
 		case started:
 			t.notice <- 0
@@ -346,6 +360,7 @@ func (b *Bot) take(work context.Context, m *message, s *seen, unlimited bool) {
 func (b *Bot) refuse(ctx context.Context, t *task, now time.Time) {
 	err := b.send(ctx, b.timing.replyLimit, t.m.Chat.ID, 0, fmt.Sprintf(textRefusal, t.m.Chat.ID))
 	sent := err == nil
+	b.recordAnswer(t, err)
 	b.refusals.end(t.m.Chat.ID, now, sent) // before finish: the next message may come right after
 	b.log.Info("chat refused", "reply_sent", sent)
 	if !b.leave(err) {
@@ -409,7 +424,7 @@ type result struct {
 // handle turns one recording from the queue into its answer.
 func (b *Bot) handle(ctx context.Context, t *task) {
 	defer b.queue.finish(t)
-	b.log.Info("recording started", "n", t.n, "kind", t.kind, "audio_s", t.rec.Duration,
+	b.log.Info("recording started", "n", t.n, "kind", t.kind, "lane", t.lane, "audio_s", t.rec.Duration,
 		"file_bytes", t.rec.Size, "waited_ms", time.Since(t.received).Milliseconds(), "still_waiting", b.queue.waitingCount())
 	b.answer(ctx, t, b.transcribe(ctx, t))
 }
@@ -418,6 +433,15 @@ func (b *Bot) handle(ctx context.Context, t *task) {
 // start: the bot is stopping and the failure is not a final answer of Telegram.
 func (b *Bot) leave(err error) bool {
 	return err != nil && b.stopping.Load() && !isPermanent(err)
+}
+
+// recordAnswer puts a message on the list of answered ones, so it is not answered again
+// after a restart. A reply that Telegram did not take for lack of an answer is left out:
+// if the update comes again, that is one more chance for the text.
+func (b *Bot) recordAnswer(t *task, sendErr error) {
+	if sendErr == nil || isPermanent(sendErr) {
+		b.answered.add(t.key, b.now())
+	}
 }
 
 // answer sends the reply and finishes the update. When the shutdown cut the work off,
@@ -434,6 +458,7 @@ func (b *Bot) answer(ctx context.Context, t *task, r result) {
 		} else {
 			sendErr = b.send(ctx, limit, t.m.Chat.ID, t.m.ID, r.reply)
 		}
+		b.recordAnswer(t, sendErr)
 		r.left = b.leave(sendErr)
 	}
 	attrs := []any{"n", t.n, "outcome", r.outcome, "reply_sent", !r.left && sendErr == nil, "file", r.text != "",
@@ -647,6 +672,9 @@ func (b *Bot) wait(ctx context.Context, t *task, id string) (sttJob, error) {
 		lastAnswer = time.Now()
 		if job.Progress != nil {
 			t.progress.Store(job.Progress)
+			if job.Progress.TotalS > shortSeconds && b.queue.relane(t) {
+				b.log.Info("recording is long after all", "n", t.n, "total_s", int(job.Progress.TotalS))
+			}
 		}
 		switch job.Status {
 		case "done":

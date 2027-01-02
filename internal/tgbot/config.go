@@ -49,8 +49,9 @@ type Config struct {
 	STTURL       string        // go-stt base URL, no trailing slash
 	STTToken     Secret        // bearer token for go-stt; empty means none is sent
 	Language     string        // language sent with every job
-	Workers      int           // recordings handled at once, one per chat
-	QueuePerChat int           // recordings of one chat that may wait beside the running one
+	StateDir     string        // where the list of answered messages is kept; empty: nowhere
+	Workers      int           // recordings handled at once, one short and one long per chat
+	QueuePerChat int           // short, and as many long, recordings of one chat that may wait beside the running ones
 	QueueTotal   int           // the same for all chats together
 	DrainTimeout time.Duration // for accepted work at shutdown
 	JobTimeout   time.Duration // cap for one recording, resend included
@@ -89,6 +90,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if maxMB > cloudMaxMB && localURL == "" {
 		return Config{}, errors.New("TGBOT_MAX_FILE_MB above 20 needs a local Bot API server (TGBOT_LOCAL_API_URL)")
+	}
+	// A missing directory is no reason to refuse: the texts arrive without it too.
+	stateDir := get("TGBOT_STATE_DIR", "")
+	if stateDir != "" && !filepath.IsAbs(stateDir) {
+		return Config{}, errors.New("TGBOT_STATE_DIR must be an absolute path")
 	}
 	chats, err := parseChats(get("TGBOT_ALLOWED_CHATS", ""))
 	if err != nil {
@@ -134,6 +140,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		STTURL:       sttURL,
 		STTToken:     sttToken,
 		Language:     get("TGBOT_LANGUAGE", "ru"),
+		StateDir:     stateDir,
 		Workers:      workers,
 		QueuePerChat: perChat,
 		QueueTotal:   total,

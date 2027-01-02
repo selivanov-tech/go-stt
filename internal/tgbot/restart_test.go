@@ -295,11 +295,11 @@ func TestCleanStopLeavesTheRestForTheNextStart(t *testing.T) {
 func TestBotProcess(t *testing.T) {
 	telegram := os.Getenv("TGBOT_TEST_TELEGRAM")
 	if telegram == "" {
-		t.Skip("runs only as a child of TestHardStopLosesNothing")
+		t.Skip("runs only as a child of the tests of a hard stop")
 	}
 	cfg := Config{
 		Token: NewSecret(testToken), AllowedChats: []int64{friend, friend2}, STTURL: os.Getenv("TGBOT_TEST_STT"),
-		MaxFile: testMaxFile, Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
+		StateDir: os.Getenv("TGBOT_TEST_STATE"), MaxFile: testMaxFile, Language: "ru", Workers: 2, QueuePerChat: 10, QueueTotal: 30, JobTimeout: time.Minute, DrainTimeout: 10 * time.Second,
 	}
 	bot := newBot(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), telegram)
 	bot.timing = testTiming()
@@ -310,20 +310,24 @@ func TestBotProcess(t *testing.T) {
 	}
 }
 
+// startProcess runs TestBotProcess between the fakes of r.
+func (r *rig) startProcess(stateDir string) (*exec.Cmd, *syncBuffer) {
+	r.t.Helper()
+	cmd := exec.CommandContext(context.WithoutCancel(r.t.Context()), os.Args[0], "-test.run=^TestBotProcess$")
+	cmd.Env = append(os.Environ(), "TGBOT_TEST_TELEGRAM="+r.tg.URL, "TGBOT_TEST_STT="+r.stt.URL, "TGBOT_TEST_STATE="+stateDir)
+	log := &syncBuffer{}
+	cmd.Stderr = log
+	if err := cmd.Start(); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = cmd.Process.Kill() })
+	return cmd, log
+}
+
 func TestHardStopLosesNothing(t *testing.T) {
 	r := newRig(t, nil)
 	g := gate(r.stt)
-	startProcess := func() (*exec.Cmd, *syncBuffer) {
-		cmd := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=^TestBotProcess$")
-		cmd.Env = append(os.Environ(), "TGBOT_TEST_TELEGRAM="+r.tg.URL, "TGBOT_TEST_STT="+r.stt.URL)
-		log := &syncBuffer{}
-		cmd.Stderr = log
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = cmd.Process.Kill() })
-		return cmd, log
-	}
+	startProcess := func() (*exec.Cmd, *syncBuffer) { return r.startProcess("") }
 
 	running := r.tg.push(friend, voice())
 	first, _ := startProcess()
@@ -354,7 +358,8 @@ func TestHardStopLosesNothing(t *testing.T) {
 	if n := r.tg.unconfirmed(); n != 0 {
 		t.Fatalf("%d unconfirmed updates after the clean stop", n)
 	}
-	// The accepted price: this one was answered, but an earlier one was unfinished.
+	// The price without a state directory: this one was answered, but an earlier one was
+	// unfinished. See TestKilledBotRepeatsNoAnswer.
 	if got := r.answersTo(answered); len(got) != 2 {
 		t.Fatalf("the answered recording got %d answers, want 2", len(got))
 	}

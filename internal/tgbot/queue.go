@@ -95,9 +95,48 @@ type task struct {
 	m        *message
 	rec      *media // nil when the message has no recording
 	kind     string
+	lane     lane   // may change while the recording runs, see queue.relane
+	key      string // names the message in the list of answered ones
 	received time.Time
 	progress atomic.Pointer[progress] // nil for a short recording
 	notice   chan int64               // gives the id of the "in the queue" message once, 0 if there is none
+}
+
+// A lane keeps its own order, so a short recording does not wait for a long one of the
+// same chat.
+type lane int
+
+const (
+	short lane = iota
+	long
+)
+
+func (l lane) String() string {
+	if l == long {
+		return "long"
+	}
+	return "short"
+}
+
+const (
+	shortSeconds = 300
+	// shortBytes stands for shortSeconds when Telegram gives no duration, as for every
+	// document. A wrong guess is put right by queue.relane.
+	shortBytes = 5 << 20
+)
+
+// laneOf goes by what the sender's program says, before anything is downloaded.
+func laneOf(rec *media) lane {
+	switch {
+	case rec.Duration > shortSeconds:
+		return long
+	case rec.Duration > 0:
+		return short
+	case rec.Size > 0 && rec.Size <= shortBytes:
+		return short
+	default:
+		return long
+	}
 }
 
 type admission int
@@ -109,39 +148,50 @@ const (
 	queueFull
 )
 
-// queue runs recordings: at most one per chat at a time, at most workers in all, the
-// oldest first. It holds file ids and numbers only; audio is fetched by run.
+// place is one lane of one chat.
+type place struct {
+	chat int64
+	lane lane
+}
+
+func (t *task) place() place { return place{t.m.Chat.ID, t.lane} }
+
+// queue runs recordings: at most one per lane of a chat at a time, at most workers in
+// all, the oldest first. Long ones leave a worker to the short ones. It holds file ids and
+// numbers only; audio is fetched by run.
 type queue struct {
 	workers int
-	perChat int // recordings of one chat beside the running one
+	maxLong int // long recordings running at once
+	perLane int // recordings of one lane of a chat beside the running one
 	total   int // recordings of all chats beside the running ones
 	run     func(*task)
 
 	mu       sync.Mutex
 	waiting  []*task
-	busy     map[int64]bool // chats with a running recording
-	accepted map[int64]int  // per chat, running and waiting
+	busy     map[place]int // running recordings; a lane can have two after relane
+	running  int
+	long     int           // of them in a long lane
+	accepted map[place]int // running and waiting
 	closed   bool
 }
 
-func newQueue(workers, perChat, total int, run func(*task)) *queue {
-	return &queue{workers: workers, perChat: perChat, total: total, run: run,
-		busy: make(map[int64]bool), accepted: make(map[int64]int)}
+func newQueue(workers, perLane, total int, run func(*task)) *queue {
+	return &queue{workers: workers, maxLong: max(workers-1, 1), perLane: perLane, total: total, run: run,
+		busy: make(map[place]int), accepted: make(map[place]int)}
 }
 
 // add accepts a recording or says which limit it is over. run must not block.
 func (q *queue) add(t *task, unlimited bool) admission {
-	chat := t.m.Chat.ID
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	switch {
 	case unlimited:
-	case q.accepted[chat] > q.perChat:
+	case q.accepted[t.place()] > q.perLane:
 		return chatFull
-	case len(q.waiting)+len(q.busy) >= q.workers+q.total:
+	case len(q.waiting)+q.running >= q.workers+q.total:
 		return queueFull
 	}
-	q.accepted[chat]++
+	q.accepted[t.place()]++
 	q.waiting = append(q.waiting, t)
 	q.startNext()
 	// Only this task can have started: the others were already blocked.
@@ -151,27 +201,63 @@ func (q *queue) add(t *task, unlimited bool) admission {
 	return started
 }
 
-// finish frees the chat and the worker of a recording.
+// finish frees the lane and the worker of a recording.
 func (q *queue) finish(t *task) {
-	chat := t.m.Chat.ID
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.busy, chat)
-	if q.accepted[chat]--; q.accepted[chat] <= 0 {
-		delete(q.accepted, chat)
-	}
+	q.leave(t)
+	q.running--
 	q.startNext()
 }
 
+// relane moves a running recording that turned out to be long out of the short lane, so
+// the next short one can start. With no place left for a long one it stays and returns
+// false; ask again later.
+func (q *queue) relane(t *task) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if t.lane == long || q.long >= q.maxLong {
+		return false
+	}
+	q.leave(t)
+	t.lane = long
+	q.accepted[t.place()]++
+	q.enter(t)
+	q.startNext()
+	return true
+}
+
+// enter and leave count a running recording. q.mu must be held.
+func (q *queue) enter(t *task) {
+	q.busy[t.place()]++
+	if t.lane == long {
+		q.long++
+	}
+}
+
+func (q *queue) leave(t *task) {
+	p := t.place()
+	if q.busy[p]--; q.busy[p] <= 0 {
+		delete(q.busy, p)
+	}
+	if q.accepted[p]--; q.accepted[p] <= 0 {
+		delete(q.accepted, p)
+	}
+	if t.lane == long {
+		q.long--
+	}
+}
+
 func (q *queue) startNext() {
-	for i := 0; i < len(q.waiting) && len(q.busy) < q.workers && !q.closed; {
+	for i := 0; i < len(q.waiting) && q.running < q.workers && !q.closed; {
 		t := q.waiting[i]
-		if q.busy[t.m.Chat.ID] {
+		if q.busy[t.place()] > 0 || t.lane == long && q.long >= q.maxLong {
 			i++
 			continue
 		}
 		q.waiting = append(q.waiting[:i:i], q.waiting[i+1:]...)
-		q.busy[t.m.Chat.ID] = true
+		q.enter(t)
+		q.running++
 		q.run(t)
 	}
 }

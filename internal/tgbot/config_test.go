@@ -29,7 +29,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.Token.reveal() != testToken || len(cfg.AllowedChats) != 0 || cfg.STTURL != "http://127.0.0.1:8080" ||
 		cfg.Language != "ru" || cfg.Workers != 2 || cfg.JobTimeout != 90*time.Minute || cfg.MaxAudio != 0 || cfg.STTToken.reveal() != "" ||
 		cfg.QueuePerChat != 10 || cfg.QueueTotal != 30 || cfg.DrainTimeout != time.Minute ||
-		cfg.LocalAPIURL != "" || cfg.LocalAPIDir != "" || cfg.MaxFile != 20<<20 {
+		cfg.StateDir != "" || cfg.LocalAPIURL != "" || cfg.LocalAPIDir != "" || cfg.MaxFile != 20<<20 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -49,6 +49,7 @@ func TestLoadConfigValues(t *testing.T) {
 		"TGBOT_MAX_AUDIO_SECONDS": "600",
 		"TGBOT_QUEUE_PER_CHAT":    "3",
 		"TGBOT_QUEUE_TOTAL":       "7",
+		"TGBOT_STATE_DIR":         "/nonexistent/state",
 		"TGBOT_DRAIN_TIMEOUT":     "0",
 	}))
 	if err != nil {
@@ -56,7 +57,7 @@ func TestLoadConfigValues(t *testing.T) {
 	}
 	if cfg.Token.reveal() != testToken || fmt.Sprint(cfg.AllowedChats) != "[101 102]" || cfg.STTURL != "http://stt:8080" ||
 		cfg.Language != "en" || cfg.Workers != 4 || cfg.JobTimeout != 5*time.Minute || cfg.MaxAudio != 10*time.Minute ||
-		cfg.QueuePerChat != 3 || cfg.QueueTotal != 7 || cfg.DrainTimeout != 0 {
+		cfg.QueuePerChat != 3 || cfg.QueueTotal != 7 || cfg.StateDir != "/nonexistent/state" || cfg.DrainTimeout != 0 {
 		t.Fatalf("unexpected values: %+v", cfg)
 	}
 }
@@ -87,6 +88,7 @@ func TestLoadConfigErrorsHideValues(t *testing.T) {
 		"local url user":     {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://" + bad + "@host", "TGBOT_LOCAL_API_FILES_DIR": "/"},
 		"local dir relative": {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://host", "TGBOT_LOCAL_API_FILES_DIR": bad},
 		"local dir missing":  {"TGBOT_TOKEN": testToken, "TGBOT_LOCAL_API_URL": "http://host", "TGBOT_LOCAL_API_FILES_DIR": "/nonexistent/" + bad},
+		"state dir relative": {"TGBOT_TOKEN": testToken, "TGBOT_STATE_DIR": bad},
 		"file size":          {"TGBOT_TOKEN": testToken, "TGBOT_MAX_FILE_MB": "0"},
 		"file size in cloud": {"TGBOT_TOKEN": testToken, "TGBOT_MAX_FILE_MB": "21"},
 		"max audio":          {"TGBOT_TOKEN": testToken, "TGBOT_MAX_AUDIO_SECONDS": "-1"},
